@@ -24,7 +24,12 @@
 // runs first, also without an HVS (QEMU with an i2c-ddc device).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
-// without it vc4d only compares. VC4D_FLIP=off scans the client's buffer
+// without it vc4d only compares. On the Pi 4 and 400 the EDID read is
+// opt-in (VC4D_EDID=on or /etc/vc4d-edid-on; HDMI0's own I2C controller,
+// ddc_stb.rs); vc4d then compares pixel valve 2 and the HDMI0 timing for
+// the preferred mode with the firmware's, and with VC4D_MODE=write or
+// /etc/vc4d-mode-write writes them itself when they match (redox-rpi#671).
+// VC4D_FLIP=off scans the client's buffer
 // out directly, as before (adapter.rs, Flip): without it the primary
 // plane is double buffered.
 
@@ -185,7 +190,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // The BCM2711 compares and dumps read only (redox-rpi#671 step 2), now
     // that a channel is seen running: the HDMI block is clocked.
     if let (Some(edid), None, true, Some(fdt)) = (&edid, fake, vc5, fdt.as_ref()) {
-        mode::compare_bcm2711(fdt, edid);
+        let same = mode::compare_bcm2711(fdt, edid);
+        // Step 3: write the same mode (VC4D_MODE=write or /etc/vc4d-mode-write).
+        if env::var("VC4D_MODE").is_ok_and(|v| v == "write") || std::path::Path::new("/etc/vc4d-mode-write").exists() {
+            match same {
+                Some(same) => {
+                    mode::write_mode_bcm2711(fdt, &same);
+                }
+                None => println!("vc4d: mode5: write: skipped, the mode registers differ from the firmware's"),
+            }
+        }
     }
     println!(
         "vc4d: taking over channel {} at {}x{}",
