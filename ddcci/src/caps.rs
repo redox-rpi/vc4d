@@ -148,9 +148,9 @@ pub fn mccs_input_name(value: u8) -> Option<&'static str> {
     })
 }
 
-/// Input names from a file of "value=name" lines (`/etc/ddc-inputs`), for
-/// monitors with their own numbers. Values are decimal or 0x-hex; `#`
-/// starts a comment.
+/// Input names from a file of "value=name" lines (`/etc/ddc-inputs`, or
+/// `~/.config/monitor-inputs` from the monitor app's Rename). Values are
+/// decimal or 0x-hex; `#` starts a comment.
 pub fn parse_input_names(text: &str) -> BTreeMap<u8, String> {
     let mut names = BTreeMap::new();
     for line in text.lines() {
@@ -170,6 +170,20 @@ pub fn parse_input_names(text: &str) -> BTreeMap<u8, String> {
         }
     }
     names
+}
+
+/// The text of an input names file, for the names a person gave in the
+/// monitor app. Names are kept to one line; parse_input_names reads it back.
+pub fn format_input_names(names: &BTreeMap<u8, String>) -> String {
+    let mut text = String::from("# Input names, value=name (monitor app, redox-rpi#917)\n");
+    for (value, name) in names {
+        let name: String = name.chars().filter(|c| !c.is_control() && *c != '#').collect();
+        let name = name.trim();
+        if !name.is_empty() {
+            text.push_str(&format!("{value}={name}\n"));
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -214,5 +228,18 @@ mod tests {
         assert_eq!(names.len(), 3);
         assert_eq!(mccs_input_name(0x11), Some("HDMI 1"));
         assert_eq!(mccs_input_name(0x13), None);
+    }
+
+    #[test]
+    fn names_round_trip() {
+        let mut names = BTreeMap::new();
+        names.insert(15u8, "Mac".to_string());
+        names.insert(17u8, " Pi 400 # x\n".to_string());
+        names.insert(19u8, "   ".to_string());
+        let text = format_input_names(&names);
+        let back = parse_input_names(&text);
+        assert_eq!(back.get(&15).map(String::as_str), Some("Mac"));
+        assert_eq!(back.get(&17).map(String::as_str), Some("Pi 400  x"));
+        assert_eq!(back.len(), 2);
     }
 }

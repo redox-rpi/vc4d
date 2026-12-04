@@ -15,7 +15,9 @@ Display and 3D drivers for the Broadcom VideoCore GPUs of the Raspberry Pi on
 
 `ddc detect`, `ddc get brightness`, `ddc set brightness 30`,
 `ddc set power standby` and `ddc caps` talk to the monitor, and the
-`monitor` app does the same with buttons and sliders. Root and the
+`monitor` app does the same with buttons and sliders. Its Rename button
+names the inputs ("Mac", "Pi 400"); the names are kept per user in
+`~/.config/monitor-inputs`. Root and the
 members of the group `display` may use them. It
 needs DDC/CI switched on in the monitor's menu, and on the Pi 4 and 400
 vc4d's EDID read (`/etc/vc4d-edid-on`), which hands the bus to vc4d
