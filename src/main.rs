@@ -22,6 +22,8 @@
 // screen (check.rs) that runs before the handover and watches after it.
 // VC4D_EDID=off skips reading the monitor's EDID over DDC (ddc.rs), which
 // runs first, also without an HVS (QEMU with an i2c-ddc device).
+// VC4D_DDCCI=off leaves out /scheme/ddc, DDC/CI transfers to the monitor
+// at I2C address 0x37 for the `ddc` tool (ddcci.rs, redox-rpi#913).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
 // without it vc4d only compares. VC4D_FLIP=off scans the client's buffer
@@ -45,6 +47,7 @@ mod adapter;
 mod check;
 mod ddc;
 mod ddc_stb;
+mod ddcci;
 mod irqprobe;
 mod vblank;
 mod mode;
@@ -106,11 +109,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             if edid_on { "" } else { ", no EDID (VC4D_EDID=on or /etc/vc4d-edid-on reads it)" }
         );
     }
-    let edid = if env::var("VC4D_EDID").is_ok_and(|v| v == "off") || (vc5 && !edid_on) {
+    let bus = if env::var("VC4D_EDID").is_ok_and(|v| v == "off") || (vc5 && !edid_on) {
         None
     } else {
-        ddc::log_edid(fdt.as_ref(), vc5)
+        ddc::open_bus(fdt.as_ref(), vc5)
     };
+    let edid = bus.as_ref().and_then(ddc::log_edid);
+    // DDC/CI shares the bus; one mutex keeps its transfers apart from
+    // vc4d's own.
+    if let Some(bus) = bus {
+        if env::var("VC4D_DDCCI").is_ok_and(|v| v == "off") {
+            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
+        } else {
+            ddcci::start(std::sync::Arc::new(std::sync::Mutex::new(bus)));
+        }
+    }
     let bus_addr = fdt
         .as_ref()
         .and_then(|fdt| fdt.find_compatible(&["brcm,bcm2711-hvs", "brcm,bcm2835-hvs"]))
