@@ -14,6 +14,10 @@
 // them, one "value=name" per line; without it the buttons show the MCCS
 // name or the number.
 //
+// Keys 1 to 9 press the input buttons, so the way back works blind: when
+// the monitor shows another computer, the Pi's keyboard still reaches the
+// app, which keeps the focus.
+//
 // After a switch the app reads the input back. If the monitor no longer
 // answers, it says so: many monitors take DDC/CI only on the input they
 // show, and then the way back is the monitor's buttons or the other
@@ -30,7 +34,7 @@ use vc4_ddcci::monitor::Monitor;
 use vc4_ddcci::slider;
 
 const W: u32 = 460;
-const H: u32 = 400;
+const H: u32 = 420;
 const PAD: i32 = 14;
 
 const BRIGHTNESS: u8 = 0x10;
@@ -346,6 +350,11 @@ impl App {
 
         // Status, wrapped to the window width.
         let mut y = top + 146;
+        if !self.inputs.is_empty() {
+            let keys = format!("Keys 1-{} switch inputs, also blind.", self.inputs.len().min(9));
+            text(win, PAD, y, &keys, DIM);
+            y += 22;
+        }
         for line in wrap(&self.status, ((W as i32 - 2 * PAD) / 8) as usize) {
             text(win, PAD, y, &line, if self.warn { WARN } else { DIM });
             y += 18;
@@ -410,6 +419,17 @@ fn main() {
         };
         match event.to_option() {
             EventOption::Quit(_) => break,
+            // Keys 1 to 9: the input buttons, usable while the monitor
+            // shows another computer.
+            EventOption::Key(k) if k.pressed && (orbclient::K_1..orbclient::K_1 + 9).contains(&k.scancode) => {
+                let i = usize::from(k.scancode - orbclient::K_1);
+                if i < app.inputs.len() && app.drag.is_none() {
+                    app.say(format!("Switching to {}...", app.inputs[i].1), false);
+                    app.draw(&mut win);
+                    app.switch_input(i);
+                    app.draw(&mut win);
+                }
+            }
             EventOption::Mouse(m) => {
                 (mx, my) = (m.x, m.y);
                 if let Some((which, _)) = app.drag {
