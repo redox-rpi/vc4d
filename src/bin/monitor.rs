@@ -246,6 +246,16 @@ impl App {
         }
     }
 
+    /// Says so instead of switching when `index` is the input shown now.
+    fn shown_already(&mut self, index: usize) -> bool {
+        let (value, label) = self.inputs[index].clone();
+        let shown = self.input == Some(u16::from(value));
+        if shown {
+            self.say(format!("{label} is shown already."), false);
+        }
+        shown
+    }
+
     fn switch_input(&mut self, index: usize) {
         let (value, label) = self.inputs[index].clone();
         let Some(mon) = self.mon.as_mut() else { return };
@@ -259,9 +269,7 @@ impl App {
         sleep(Duration::from_millis(1500));
         self.input = Some(u16::from(value));
         match mon.get(INPUT) {
-            Ok(_) => {
-                self.say(format!("Switched to {label}. The monitor still answers, so this app can switch back."), false);
-            }
+            Ok(_) => self.say(format!("Switched to {label}."), false),
             Err(_) => {
                 self.say(
                     format!(
@@ -516,13 +524,17 @@ fn main() {
                             typed.pop();
                         }
                     }
-                    _ => {
-                        if let Some((_, typed)) = app.editing.as_mut() {
-                            let c = k.character;
-                            if !c.is_control() && c != '#' && c != '\0' && typed.chars().count() < NAME_MAX {
-                                typed.push(c);
-                            }
-                        }
+                    _ => {}
+                }
+                app.draw(&mut win);
+            }
+            // The letters themselves: Orbital sends them as text input, not
+            // in the key event (its character is always zero).
+            EventOption::TextInput(t) if app.editing.is_some() => {
+                if let Some((_, typed)) = app.editing.as_mut() {
+                    let c = t.character;
+                    if !c.is_control() && c != '#' && typed.chars().count() < NAME_MAX {
+                        typed.push(c);
                     }
                 }
                 app.draw(&mut win);
@@ -538,6 +550,8 @@ fn main() {
                 let i = usize::from(k.scancode - orbclient::K_1);
                 if i < app.inputs.len() && app.drag.is_none() && app.picking {
                     app.start_rename(i);
+                    app.draw(&mut win);
+                } else if i < app.inputs.len() && app.drag.is_none() && app.shown_already(i) {
                     app.draw(&mut win);
                 } else if i < app.inputs.len() && app.drag.is_none() {
                     app.say(format!("Switching to {}...", app.inputs[i].1), false);
@@ -574,6 +588,7 @@ fn main() {
                     }
                     match hit {
                         Some(Hit::Input(i)) if app.picking => app.start_rename(i),
+                        Some(Hit::Input(i)) if app.shown_already(i) => {}
                         Some(Hit::Input(i)) => {
                             app.say(format!("Switching to {}...", app.inputs[i].1), false);
                             app.draw(&mut win);
