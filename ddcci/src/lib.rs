@@ -25,6 +25,7 @@ pub mod access;
 pub mod caps;
 pub mod monitor;
 pub mod slider;
+pub mod value;
 
 /// Destination address of a request (0x37 << 1).
 const DEST: u8 = 0x6e;

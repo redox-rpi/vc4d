@@ -6,17 +6,23 @@
 //
 //   ddc detect                 DDC/CI there? brightness and MCCS version
 //   ddc get <code>             a VCP feature: current and maximum value
-//   ddc set <code> <value>     sets a VCP feature
+//   ddc set <code> <value>     sets a VCP feature; <value> may also be a
+//                              step (+10, -10) or, for the input, the n-th
+//                              input the monitor lists (#2)
 //   ddc caps                   the monitor's capability string
 //
 // <code> is a name (brightness, contrast, input, volume, power, version),
 // 0x-hex or decimal. Power takes on, standby, suspend, off, hard-off or a
-// number. The monitor must have DDC/CI switched on in its menu.
+// number. Steps and list positions (vc4_ddcci::value) work the same on
+// any monitor, for hot keys (redox-rpi#936): `ddc set brightness +10`,
+// `ddc set input #2` (the order of the monitor app's keys 1 to 9). The
+// monitor must have DDC/CI switched on in its menu.
 
 use std::process::ExitCode;
 
 use vc4_ddcci as ddcci;
 use vc4_ddcci::monitor::Monitor;
+use vc4_ddcci::value::{self, Target};
 
 fn describe(vcp: &ddcci::Vcp) -> String {
     let name = ddcci::code_name(vcp.code).map_or(String::new(), |n| format!(" ({n})"));
@@ -32,6 +38,7 @@ fn usage() -> ExitCode {
     eprintln!("usage: ddc detect | get <code> | set <code> <value> | caps");
     eprintln!("codes: brightness contrast input volume power version, or 0x-hex / decimal");
     eprintln!("power values: on standby suspend off hard-off");
+    eprintln!("values may be steps (+10, -10); input #N is the monitor's N-th input");
     ExitCode::from(2)
 }
 
@@ -62,7 +69,18 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, code, value] if cmd == "set" => {
             let code = ddcci::parse_code(code).ok_or(format!("unknown VCP code {code}"))?;
-            let value = ddcci::parse_value(code, value).ok_or(format!("bad value {value}"))?;
+            let target = value::parse(code, value).ok_or(format!("bad value {value}"))?;
+            let value = match target {
+                Target::Set(v) => v,
+                Target::Step(_) => {
+                    let now = mon.get(code)?;
+                    value::resolve(target, now.current, now.max, &[])?
+                }
+                Target::Input(_) => {
+                    let caps = mon.caps()?;
+                    value::resolve(target, 0, 0, caps.inputs())?
+                }
+            };
             mon.set(code, value)?;
             println!("VCP {code:#04x} set to {value}");
             Ok(())
