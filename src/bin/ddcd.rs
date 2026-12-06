@@ -14,7 +14,8 @@
 // from the firmware's auto-i2c engine), waits while another transfer runs,
 // and tries a failed transfer twice more after a pause.
 //
-// Environment: DDCD=off ends it at once.
+// Environment: DDCD=off ends it at once, and so does DISPLAY_DRIVER=vc4d
+// (redox-rpi#967, ddcbus/src/choice.rs).
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -44,6 +45,10 @@ fn main() -> ExitCode {
     common::init();
     if std::env::var("DDCD").is_ok_and(|v| v == "off") {
         println!("ddcd: off (DDCD=off)");
+        return ExitCode::SUCCESS;
+    }
+    if vc4_ddcbus::choice::display_driver() == vc4_ddcbus::choice::Driver::Vc4d {
+        println!("ddcd: vc4d is the display driver (DISPLAY_DRIVER=vc4d), it serves /scheme/ddc");
         return ExitCode::SUCCESS;
     }
     if scheme_exists("ddc") {

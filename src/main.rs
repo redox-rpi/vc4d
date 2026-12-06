@@ -15,7 +15,9 @@
 // adapter.rs for the files). soc_phys() and ram_bus_offset() come from
 // redox-rpi's rpi-fbd (MIT).
 //
-// Environment: VC4D=off leaves the display to vesad or rpi-fbd.
+// Environment: VC4D=off leaves the display to vesad or rpi-fbd. With
+// VC4D_OPT_IN=1 (images with both drivers, redox-rpi#967) vc4d runs only
+// when DISPLAY_DRIVER=vc4d is set at boot (ddcbus/src/choice.rs).
 // VC4D_FAKE=WIDTHxHEIGHT runs against an HVS in memory (QEMU has none):
 // everything but the picture. VC4D_LOG=1 logs every new display list (the
 // first ones are always logged). VC4D_CHECK=off skips the check without a
@@ -90,6 +92,14 @@ fn give_up(daemon: daemon::Daemon, why: &str) -> ! {
 fn daemon(daemon: daemon::Daemon) -> ! {
     if env::var("VC4D").is_ok_and(|v| v == "off") {
         give_up(daemon, "off (VC4D=off)");
+    }
+    // Images with both rpi-fbd and vc4d (redox-rpi#967) start vc4d with
+    // VC4D_OPT_IN=1: it then runs only when DISPLAY_DRIVER=vc4d was chosen
+    // at boot (cmdline.txt), and rpi-fbd has stayed off.
+    if env::var("VC4D_OPT_IN").is_ok_and(|v| v == "1")
+        && vc4_ddcbus::choice::display_driver() != vc4_ddcbus::choice::Driver::Vc4d
+    {
+        give_up(daemon, "not chosen (DISPLAY_DRIVER is not vc4d)");
     }
 
     let dtb = std::fs::read("/scheme/kernel.dtb").unwrap_or_default();
