@@ -39,6 +39,9 @@ fn devicetree() -> Vec<u8> {
 
 fn main() -> ExitCode {
     vc4_ddcbus::set_name("ddcd");
+    // physmap of the DDC controller needs the memory scheme's root fd
+    // (pi-tests Test 864: ddcd panicked at the first open without it).
+    common::init();
     if std::env::var("DDCD").is_ok_and(|v| v == "off") {
         println!("ddcd: off (DDCD=off)");
         return ExitCode::SUCCESS;
