@@ -8,7 +8,8 @@
 //   controllers, and the EDID read that vc4d logs;
 // - stb.rs: the BCM2711's HDMI I2C controller (Pi 4, Pi 400);
 // - scheme.rs: /scheme/ddc, raw transfers to the DDC/CI address 0x37 for
-//   the `ddc` tool and the monitor app (RFC 0008).
+//   the `ddc` tool and the monitor app (RFC 0008);
+// - choice.rs: the display driver chosen at boot (DISPLAY_DRIVER).
 //
 // Log lines start with the name of the program (set_name), so the same
 // code logs as "vc4d:" or "ddcd:".
@@ -24,6 +25,7 @@ macro_rules! log {
     };
 }
 pub mod bsc;
+pub mod choice;
 pub mod scheme;
 pub mod stb;
 
