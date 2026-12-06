@@ -11,8 +11,12 @@
 // of a repeated start: the BSC has none, and EDID EEPROMs keep the offset
 // between transfers.
 //
-// The same bus carries DDC/CI at address 0x37 (redox-rpi#913): ddcci.rs
+// The same bus carries DDC/CI at address 0x37 (redox-rpi#913): scheme.rs
 // serves raw transfers to it as /scheme/ddc, through the Bus below.
+//
+// The firmware may use the bus too: with rpi-fbd it still owns HDMI and
+// reads the EDID itself on a hot plug (redox-rpi#958). Before a transfer
+// the controller is left alone while one runs (wait_idle).
 
 use std::time::{Duration, Instant};
 
@@ -50,13 +54,15 @@ const S_CLKT: u32 = 1 << 9;
 /// and 100 kHz at 400 MHz, inside DDC's 100 kHz either way.
 const DIVIDER: u32 = 4000;
 const TIMEOUT: Duration = Duration::from_millis(200);
+/// How long a transfer of someone else (the firmware) may hold the bus.
+const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 pub struct Ddc {
     regs: *mut u32,
     pub phys: usize,
 }
 
-// The registers are only touched through the Bus, behind ddcci.rs's mutex.
+// The registers are only touched through the Bus, by their one owner (vc4d's EDID read, then scheme.rs).
 unsafe impl Send for Ddc {}
 
 impl Ddc {
@@ -75,6 +81,17 @@ impl Ddc {
 
     fn write(&self, reg: usize, value: u32) {
         unsafe { self.regs.add(reg / 4).write_volatile(value) }
+    }
+
+    /// Waits up to IDLE_WAIT while a transfer runs on the bus (the
+    /// firmware's EDID read on a hot plug, redox-rpi#958), so that reset()
+    /// does not cut it off. A transfer that never ends is cut off after
+    /// that, as before.
+    fn wait_idle(&self) {
+        let start = Instant::now();
+        while self.read(S) & S_TA != 0 && start.elapsed() < IDLE_WAIT {
+            std::hint::spin_loop();
+        }
     }
 
     /// Clears the FIFO and the sticky status bits, sets the clock.
@@ -137,6 +154,7 @@ impl Ddc {
     /// Reads `buf.len()` bytes of the EDID from `offset` (0 or 128: blocks
     /// beyond the second need the E-DDC segment pointer, not done yet).
     pub fn read_edid(&self, offset: u8, buf: &mut [u8]) -> Result<(), String> {
+        self.wait_idle();
         self.reset();
         self.write(A, EDID_ADDR);
         // Write the offset.
@@ -155,6 +173,7 @@ impl Ddc {
 
     /// One write transfer of `tx` to the device at `addr`.
     pub fn write_to(&self, addr: u32, tx: &[u8]) -> Result<(), String> {
+        self.wait_idle();
         self.reset();
         self.write(A, addr);
         self.write(DLEN, tx.len() as u32);
@@ -164,6 +183,7 @@ impl Ddc {
 
     /// One read transfer of `buf.len()` bytes from the device at `addr`.
     pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
+        self.wait_idle();
         self.reset();
         self.write(A, addr);
         self.write(DLEN, buf.len() as u32);
@@ -177,26 +197,26 @@ impl Ddc {
 }
 
 /// The DDC controller of the SoC: the BCM283x's BSC2, or the BCM2711's
-/// HDMI I2C controller (ddc_stb.rs).
+/// HDMI I2C controller (stb.rs).
 pub enum Bus {
     Bsc(Ddc),
-    Stb(crate::ddc_stb::StbDdc),
+    Stb(crate::stb::StbDdc),
 }
 
 impl Bus {
     pub fn open(fdt: Option<&Fdt>, vc5: bool) -> Result<Bus, String> {
         if vc5 {
             let fdt = fdt.ok_or("no devicetree, so no BCM2711 DDC controller")?;
-            return crate::ddc_stb::StbDdc::open(fdt).map(Bus::Stb);
+            return crate::stb::StbDdc::open(fdt).map(Bus::Stb);
         }
         Ddc::open(fdt).map(Bus::Bsc)
     }
 
-    fn log_where(&self) {
+    pub fn log_where(&self) {
         match self {
-            Bus::Bsc(ddc) => println!("vc4d: edid: DDC controller at {:#x}", ddc.phys),
-            Bus::Stb(ddc) => println!(
-                "vc4d: edid: BCM2711 HDMI0 DDC controller at {:#x}, auto-i2c {}",
+            Bus::Bsc(ddc) => log!("edid: DDC controller at {:#x}", ddc.phys),
+            Bus::Stb(ddc) => log!(
+                "edid: BCM2711 HDMI0 DDC controller at {:#x}, auto-i2c {}",
                 ddc.phys,
                 ddc.auto_phys.map_or("none".to_string(), |a| format!("at {a:#x}, released"))
             ),
@@ -210,7 +230,7 @@ impl Bus {
         }
     }
 
-    /// One write transfer to `addr` (DDC/CI, ddcci.rs).
+    /// One write transfer to `addr` (DDC/CI, scheme.rs).
     pub fn write_to(&self, addr: u32, tx: &[u8]) -> Result<(), String> {
         match self {
             Bus::Bsc(ddc) => ddc.write_to(addr, tx),
@@ -218,7 +238,7 @@ impl Bus {
         }
     }
 
-    /// One read transfer from `addr` (DDC/CI, ddcci.rs).
+    /// One read transfer from `addr` (DDC/CI, scheme.rs).
     pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
         match self {
             Bus::Bsc(ddc) => ddc.read_from(addr, buf),
@@ -243,7 +263,7 @@ pub fn open_bus(fdt: Option<&Fdt>, vc5: bool) -> Option<Bus> {
             Some(ddc)
         }
         Err(err) => {
-            println!("vc4d: edid: {err}");
+            log!("edid: {err}");
             None
         }
     }
@@ -255,47 +275,47 @@ pub fn open_bus(fdt: Option<&Fdt>, vc5: bool) -> Option<Bus> {
 pub fn log_edid(ddc: &Bus) -> Option<vc4_edid::Edid> {
     let mut data = vec![0u8; vc4_edid::BLOCK];
     if let Err(err) = ddc.read_edid(0, &mut data) {
-        println!("vc4d: edid: FAIL: {err}");
+        log!("edid: FAIL: {err}");
         return None;
     }
     if data[126] > 0 {
         let mut ext = vec![0u8; vc4_edid::BLOCK];
         match ddc.read_edid(128, &mut ext) {
             Ok(()) => data.extend_from_slice(&ext),
-            Err(err) => println!("vc4d: edid: extension block: {err}"),
+            Err(err) => log!("edid: extension block: {err}"),
         }
     }
     for (i, line) in data.chunks(16).enumerate() {
         let hex: Vec<String> = line.iter().map(|b| format!("{b:02x}")).collect();
-        println!("vc4d: edid: raw {:03x}: {}", i * 16, hex.join(" "));
+        log!("edid: raw {:03x}: {}", i * 16, hex.join(" "));
     }
     let edid = match vc4_edid::Edid::parse(&data) {
         Ok(edid) => edid,
         Err(err) => {
-            println!("vc4d: edid: FAIL: {err}");
+            log!("edid: FAIL: {err}");
             return None;
         }
     };
-    println!("vc4d: edid: PASS: {edid}");
+    log!("edid: PASS: {edid}");
     match edid.preferred() {
-        Some(t) => println!("vc4d: edid: preferred {t}"),
-        None => println!("vc4d: edid: no preferred mode"),
+        Some(t) => log!("edid: preferred {t}"),
+        None => log!("edid: no preferred mode"),
     }
     for t in edid.timings.iter().skip(1) {
-        println!("vc4d: edid: detailed {t}");
+        log!("edid: detailed {t}");
     }
     if let Some(r) = edid.range {
-        println!(
-            "vc4d: edid: range {}-{} Hz vertical, {}-{} kHz horizontal, pixel clock up to {} MHz",
+        log!(
+            "edid: range {}-{} Hz vertical, {}-{} kHz horizontal, pixel clock up to {} MHz",
             r.vmin_hz, r.vmax_hz, r.hmin_khz, r.hmax_khz, r.max_pixel_mhz
         );
     }
     let list = |modes: &[vc4_edid::Mode]| modes.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(" ");
     if !edid.established.is_empty() {
-        println!("vc4d: edid: established {}", list(&edid.established));
+        log!("edid: established {}", list(&edid.established));
     }
     if !edid.standard.is_empty() {
-        println!("vc4d: edid: standard {}", list(&edid.standard));
+        log!("edid: standard {}", list(&edid.standard));
     }
     if let Some(cea) = &edid.cea {
         let vics: Vec<String> = cea
@@ -306,8 +326,8 @@ pub fn log_edid(ddc: &Bus) -> Option<vc4_edid::Edid> {
                 format!("{vic}{mode}{}", if native { "*" } else { "" })
             })
             .collect();
-        println!(
-            "vc4d: edid: CEA-861 rev {}, {}{}{}, video codes {}",
+        log!(
+            "edid: CEA-861 rev {}, {}{}{}, video codes {}",
             cea.revision,
             if cea.hdmi { "HDMI" } else { "DVI" },
             if cea.audio { ", audio" } else { "" },
@@ -315,7 +335,7 @@ pub fn log_edid(ddc: &Bus) -> Option<vc4_edid::Edid> {
             vics.join(" ")
         );
         for t in &cea.timings {
-            println!("vc4d: edid: CEA detailed {t}");
+            log!("edid: CEA detailed {t}");
         }
     }
     Some(edid)

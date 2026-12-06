@@ -14,8 +14,18 @@
 // then 0x80 | length, the payload and a checksum. Its checksum starts with
 // 0x50 (the "host" address of the reply) in place of the destination.
 // Length 0 is the null message: the monitor has nothing (yet) or is busy.
+//
+// Also here: the capability string parser (caps.rs), the access rule for
+// /scheme/ddc (access.rs), the Monitor type that talks to /scheme/ddc
+// (monitor.rs) and the monitor app's slider arithmetic (slider.rs).
 
 use std::fmt;
+
+pub mod access;
+pub mod caps;
+pub mod monitor;
+pub mod slider;
+pub mod value;
 
 /// Destination address of a request (0x37 << 1).
 const DEST: u8 = 0x6e;
