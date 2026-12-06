@@ -10,6 +10,9 @@
 // code is our own. Two plain transfers (write the offset, then read) instead
 // of a repeated start: the BSC has none, and EDID EEPROMs keep the offset
 // between transfers.
+//
+// The same bus carries DDC/CI at address 0x37 (redox-rpi#913): ddcci.rs
+// serves raw transfers to it as /scheme/ddc, through the Bus below.
 
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,9 @@ pub struct Ddc {
     pub phys: usize,
 }
 
+// The registers are only touched through the Bus, behind ddcci.rs's mutex.
+unsafe impl Send for Ddc {}
+
 impl Ddc {
     /// Maps the DDC controller the devicetree's hdmi node points at.
     pub fn open(fdt: Option<&Fdt>) -> Result<Ddc, String> {
@@ -83,7 +89,7 @@ impl Ddc {
     /// Waits for the transfer to end; feeds `tx` into the FIFO and reads
     /// bytes into `rx` as they come. The FIFO is written only once the
     /// transfer runs (QEMU's BSC drops bytes written before the start).
-    fn finish(&self, mut tx: &[u8], mut rx: Option<&mut [u8]>) -> Result<usize, String> {
+    fn finish(&self, addr: u32, mut tx: &[u8], mut rx: Option<&mut [u8]>) -> Result<usize, String> {
         let start = Instant::now();
         let mut got = 0;
         loop {
@@ -103,7 +109,7 @@ impl Ddc {
             }
             if s & S_ERR != 0 {
                 self.reset();
-                return Err("no acknowledge (no monitor, or it does not answer at 0x50)".into());
+                return Err(format!("no acknowledge (no monitor, or it does not answer at {addr:#04x})"));
             }
             if s & S_CLKT != 0 {
                 self.reset();
@@ -136,13 +142,35 @@ impl Ddc {
         // Write the offset.
         self.write(DLEN, 1);
         self.write(C, C_I2CEN | C_ST);
-        self.finish(&[offset], None).map_err(|e| format!("offset {offset}: {e}"))?;
+        self.finish(EDID_ADDR, &[offset], None).map_err(|e| format!("offset {offset}: {e}"))?;
         // Read the bytes.
         self.write(DLEN, buf.len() as u32);
         self.write(C, C_I2CEN | C_ST | C_CLEAR | C_READ);
-        let got = self.finish(&[], Some(buf)).map_err(|e| format!("read at {offset}: {e}"))?;
+        let got = self.finish(EDID_ADDR, &[], Some(buf)).map_err(|e| format!("read at {offset}: {e}"))?;
         if got != buf.len() {
             return Err(format!("read at {offset}: {got} of {} bytes", buf.len()));
+        }
+        Ok(())
+    }
+
+    /// One write transfer of `tx` to the device at `addr`.
+    pub fn write_to(&self, addr: u32, tx: &[u8]) -> Result<(), String> {
+        self.reset();
+        self.write(A, addr);
+        self.write(DLEN, tx.len() as u32);
+        self.write(C, C_I2CEN | C_ST);
+        self.finish(addr, tx, None).map(|_| ())
+    }
+
+    /// One read transfer of `buf.len()` bytes from the device at `addr`.
+    pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
+        self.reset();
+        self.write(A, addr);
+        self.write(DLEN, buf.len() as u32);
+        self.write(C, C_I2CEN | C_ST | C_CLEAR | C_READ);
+        let got = self.finish(addr, &[], Some(buf))?;
+        if got != buf.len() {
+            return Err(format!("{got} of {} bytes", buf.len()));
         }
         Ok(())
     }
@@ -150,13 +178,13 @@ impl Ddc {
 
 /// The DDC controller of the SoC: the BCM283x's BSC2, or the BCM2711's
 /// HDMI I2C controller (ddc_stb.rs).
-enum Bus {
+pub enum Bus {
     Bsc(Ddc),
     Stb(crate::ddc_stb::StbDdc),
 }
 
 impl Bus {
-    fn open(fdt: Option<&Fdt>, vc5: bool) -> Result<Bus, String> {
+    pub fn open(fdt: Option<&Fdt>, vc5: bool) -> Result<Bus, String> {
         if vc5 {
             let fdt = fdt.ok_or("no devicetree, so no BCM2711 DDC controller")?;
             return crate::ddc_stb::StbDdc::open(fdt).map(Bus::Stb);
@@ -181,6 +209,22 @@ impl Bus {
             Bus::Stb(ddc) => ddc.read_edid(offset, buf),
         }
     }
+
+    /// One write transfer to `addr` (DDC/CI, ddcci.rs).
+    pub fn write_to(&self, addr: u32, tx: &[u8]) -> Result<(), String> {
+        match self {
+            Bus::Bsc(ddc) => ddc.write_to(addr, tx),
+            Bus::Stb(ddc) => ddc.write_to(addr, tx),
+        }
+    }
+
+    /// One read transfer from `addr` (DDC/CI, ddcci.rs).
+    pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
+        match self {
+            Bus::Bsc(ddc) => ddc.read_from(addr, buf),
+            Bus::Stb(ddc) => ddc.read_from(addr, buf),
+        }
+    }
 }
 
 /// The bus address of the controller in the hdmi node's `ddc` property.
@@ -191,18 +235,24 @@ fn ddc_bus_addr(fdt: &Fdt) -> Option<usize> {
     Some(node.reg()?.next()?.starting_address as usize)
 }
 
+/// Opens the SoC's DDC controller, or logs why not.
+pub fn open_bus(fdt: Option<&Fdt>, vc5: bool) -> Option<Bus> {
+    match Bus::open(fdt, vc5) {
+        Ok(ddc) => {
+            ddc.log_where();
+            Some(ddc)
+        }
+        Err(err) => {
+            println!("vc4d: edid: {err}");
+            None
+        }
+    }
+}
+
 /// Reads the EDID (base block and the first extension, if there is one)
 /// and logs what the monitor says it can show, with the raw bytes.
 /// Returns the EDID when it parsed.
-pub fn log_edid(fdt: Option<&Fdt>, vc5: bool) -> Option<vc4_edid::Edid> {
-    let ddc = match Bus::open(fdt, vc5) {
-        Ok(ddc) => ddc,
-        Err(err) => {
-            println!("vc4d: edid: {err}");
-            return None;
-        }
-    };
-    ddc.log_where();
+pub fn log_edid(ddc: &Bus) -> Option<vc4_edid::Edid> {
     let mut data = vec![0u8; vc4_edid::BLOCK];
     if let Err(err) = ddc.read_edid(0, &mut data) {
         println!("vc4d: edid: FAIL: {err}");
