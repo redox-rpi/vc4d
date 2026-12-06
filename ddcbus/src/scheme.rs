@@ -3,8 +3,8 @@
 // DDC/CI transfers for user space (redox-rpi#913): /scheme/ddc.
 //
 // DDC/CI (VESA MCCS over DDC) talks to the monitor at I2C address 0x37 on
-// the same HDMI DDC lines as the EDID. vc4d owns that bus (ddc.rs,
-// ddc_stb.rs), so it hands out raw transfers to 0x37 and nothing else: the
+// the same HDMI DDC lines as the EDID. vc4d or ddcd owns that bus (bsc.rs,
+// stb.rs), so it hands out raw transfers to 0x37 and nothing else: the
 // EDID EEPROM at 0x50 cannot be written through it. The MCCS messages
 // (checksums, the waits between them, the replies) are the `ddc` tool's
 // job (ddcci/ crate, src/bin/ddc.rs).
@@ -14,23 +14,30 @@
 // transaction to 0x37 (1 to 32 bytes: the bytes after the address byte,
 // starting with the source address 0x51). Each read is one I2C read
 // transaction of the buffer's length (1 to 64 bytes). A transfer the
-// monitor does not acknowledge fails with EIO. One mutex serialises the
-// transfers with vc4d's own EDID reads.
+// monitor does not acknowledge fails with EIO. The scheme owns the bus,
+// so its transfers run one at a time; vc4d reads the EDID before.
+//
+// ddcd (redox-rpi#958) serves the same scheme next to rpi-fbd, where the
+// firmware still reads the EDID on a hot plug: it opens the bus only at
+// the first open of /scheme/ddc (serve_lazy), and tries a failed transfer
+// again (Options::retries) after a short pause, since a transfer that
+// meets the firmware's fails as a missing acknowledge or a timeout. vc4d
+// opens its bus at the start and does not retry (start).
 //
 // VC4D_DDCCI=off leaves the scheme out. On the BCM2711 the bus is only
 // opened when the EDID is read (VC4D_EDID=on or /etc/vc4d-edid-on), since
 // that takes it from the firmware's auto-i2c engine.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use redox_scheme::scheme::{SchemeState, SchemeSync, register_scheme_inner};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
-use syscall::error::{EACCES, EBADF, EINVAL, EIO, ENOSYS, Error, Result};
+use syscall::error::{EACCES, EBADF, EINVAL, EIO, ENODEV, ENOSYS, Error, Result};
 use syscall::schemev2::NewFdFlags;
 
-use crate::ddc::Bus;
+use crate::Bus;
 
 /// The DDC/CI address (8-bit 0x6e/0x6f on the wire).
 const DDCCI_ADDR: u32 = 0x37;
@@ -42,11 +49,31 @@ enum Handle {
     Client,
 }
 
+/// Opens the bus at the first open of /scheme/ddc (ddcd).
+pub type Opener = Box<dyn FnMut() -> std::result::Result<Bus, String> + Send>;
+
+pub struct Options {
+    /// How often a failed transfer is tried again.
+    pub retries: u32,
+    /// The pause before each new try.
+    pub pause: Duration,
+}
+
+impl Options {
+    /// vc4d's: no retries.
+    pub const fn once() -> Options {
+        Options { retries: 0, pause: Duration::ZERO }
+    }
+}
+
 struct DdcScheme {
-    bus: Arc<Mutex<Bus>>,
+    bus: Option<Bus>,
+    opener: Option<Opener>,
+    options: Options,
     handles: BTreeMap<usize, Handle>,
     next: usize,
     errors: u64,
+    retried: u64,
 }
 
 impl DdcScheme {
@@ -69,9 +96,54 @@ impl DdcScheme {
     fn failed(&mut self, what: &str, err: &str) -> Error {
         self.errors += 1;
         if self.errors <= 5 || self.errors % 100 == 0 {
-            println!("vc4d: ddc: {what}: {err} ({} errors)", self.errors);
+            log!("ddc: {what}: {err} ({} errors)", self.errors);
         }
         Error::new(EIO)
+    }
+
+    /// Opens the bus if it is not open yet (ddcd), else nothing.
+    fn ensure_bus(&mut self) -> Result<()> {
+        if self.bus.is_some() {
+            return Ok(());
+        }
+        let Some(opener) = self.opener.as_mut() else {
+            return Err(Error::new(ENODEV));
+        };
+        match opener() {
+            Ok(bus) => {
+                bus.log_where();
+                self.bus = Some(bus);
+                Ok(())
+            }
+            Err(err) => {
+                log!("ddc: {err}");
+                Err(Error::new(ENODEV))
+            }
+        }
+    }
+
+    /// Runs one transfer, and again after a pause while it fails and
+    /// retries are left. Returns the last error.
+    fn transfer(&mut self, mut op: impl FnMut(&Bus) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+        let bus = self.bus.as_ref().ok_or("the bus is not open")?;
+        let mut tries = 0;
+        loop {
+            match op(bus) {
+                Ok(()) => break,
+                Err(err) if tries >= self.options.retries => return Err(err),
+                Err(_) => {
+                    tries += 1;
+                    pause(self.options.pause);
+                }
+            }
+        }
+        if tries > 0 {
+            self.retried += 1;
+            if self.retried <= 5 || self.retried % 100 == 0 {
+                log!("ddc: passed on try {} ({} transfers needed a retry)", tries + 1, self.retried);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -95,6 +167,7 @@ impl SchemeSync for DdcScheme {
         if !vc4_ddcci::access::allowed(ctx.uid, ctx.gid, &group, &passwd) {
             return Err(Error::new(EACCES));
         }
+        self.ensure_bus()?;
         Ok(OpenResult::ThisScheme { number: self.insert(Handle::Client), flags: NewFdFlags::empty() })
     }
 
@@ -103,7 +176,7 @@ impl SchemeSync for DdcScheme {
         if buf.is_empty() || buf.len() > MAX_READ {
             return Err(Error::new(EINVAL));
         }
-        let result = self.bus.lock().unwrap_or_else(|e| e.into_inner()).read_from(DDCCI_ADDR, buf);
+        let result = self.transfer(|bus| bus.read_from(DDCCI_ADDR, buf));
         result.map(|()| buf.len()).map_err(|err| self.failed("read", &err))
     }
 
@@ -112,7 +185,7 @@ impl SchemeSync for DdcScheme {
         if buf.is_empty() || buf.len() > MAX_WRITE {
             return Err(Error::new(EINVAL));
         }
-        let result = self.bus.lock().unwrap_or_else(|e| e.into_inner()).write_to(DDCCI_ADDR, buf);
+        let result = self.transfer(|bus| bus.write_to(DDCCI_ADDR, buf));
         result.map(|()| buf.len()).map_err(|err| self.failed("write", &err))
     }
 
@@ -121,24 +194,45 @@ impl SchemeSync for DdcScheme {
     }
 }
 
-/// Serves /scheme/ddc on a thread of its own.
-pub fn start(bus: Arc<Mutex<Bus>>) {
-    let spawned = thread::Builder::new().name("ddc".into()).spawn(move || {
-        if let Err(err) = serve(bus) {
-            println!("vc4d: ddc: {err}, /scheme/ddc gone");
-        }
-    });
-    if let Err(err) = spawned {
-        println!("vc4d: ddc: no thread: {err}");
+/// Waits `time` by watching the clock, as the controllers do: in QEMU a
+/// thread::sleep in ddcd did not come back (redox-rpi#958).
+fn pause(time: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < time {
+        std::hint::spin_loop();
     }
 }
 
-fn serve(bus: Arc<Mutex<Bus>>) -> std::result::Result<(), String> {
+/// Serves /scheme/ddc on a thread of its own, on a bus that is open
+/// (vc4d, after its EDID read).
+pub fn start(bus: Bus) {
+    let spawned = thread::Builder::new().name("ddc".into()).spawn(move || {
+        if let Err(err) = serve(Some(bus), None, Options::once()) {
+            log!("ddc: {err}, /scheme/ddc gone");
+        }
+    });
+    if let Err(err) = spawned {
+        log!("ddc: no thread: {err}");
+    }
+}
+
+/// Serves /scheme/ddc on this thread and opens the bus with `opener` at
+/// the first open (ddcd).
+pub fn serve_lazy(opener: Opener, options: Options) -> std::result::Result<(), String> {
+    serve(None, Some(opener), options)
+}
+
+fn serve(
+    bus: Option<Bus>,
+    opener: Option<Opener>,
+    options: Options,
+) -> std::result::Result<(), String> {
     let socket = Socket::create().map_err(|e| format!("no scheme socket: {e}"))?;
-    let mut scheme = DdcScheme { bus, handles: BTreeMap::new(), next: 0, errors: 0 };
+    let mut scheme =
+        DdcScheme { bus, opener, options, handles: BTreeMap::new(), next: 0, errors: 0, retried: 0 };
     let root = scheme.scheme_root().map_err(|e| format!("no root: {e}"))?;
     register_scheme_inner(&socket, "ddc", root).map_err(|e| format!("cannot register: {e}"))?;
-    println!("vc4d: ddc: DDC/CI at {DDCCI_ADDR:#04x} on /scheme/ddc");
+    log!("ddc: DDC/CI at {DDCCI_ADDR:#04x} on /scheme/ddc");
     let mut state = SchemeState::new();
     loop {
         let request = match socket.next_request(SignalBehavior::Restart) {
