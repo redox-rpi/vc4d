@@ -19,8 +19,8 @@ use fdt::Fdt;
 
 /// println! with the program name in front.
 macro_rules! log {
-    ($fmt:literal $($arg:tt)*) => {
-        println!(concat!("{}: ", $fmt), $crate::name() $($arg)*)
+    ($($arg:tt)*) => {
+        println!("{}: {}", $crate::name(), format_args!($($arg)*))
     };
 }
 pub(crate) use log;
