@@ -54,6 +54,7 @@ const AUTOI2C_RELEASE_BSC: u32 = 1 << 1;
 
 const MAX_XFER: usize = 32;
 const TIMEOUT: Duration = Duration::from_millis(200);
+const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Maps `size` bytes at a physical address that need not be page aligned.
 fn map(phys: usize, size: usize, what: &str) -> Result<*mut u32, String> {
@@ -70,7 +71,7 @@ pub struct StbDdc {
     pub auto_phys: Option<usize>,
 }
 
-// The registers are only touched through the Bus, behind ddcci.rs's mutex.
+// The registers are only touched through the Bus, by their one owner (vc4d's EDID read, then scheme.rs).
 unsafe impl Send for StbDdc {}
 
 impl StbDdc {
@@ -99,6 +100,20 @@ impl StbDdc {
         Ok(ddc)
     }
 
+    /// Waits up to IDLE_WAIT while a transfer of someone else (the
+    /// firmware) runs: ENABLE set and INTRP not yet (redox-rpi#958). A
+    /// transfer that never ends is cut off after that, as before.
+    fn wait_idle(&self) {
+        let start = Instant::now();
+        while start.elapsed() < IDLE_WAIT {
+            let s = self.read(IIC_ENABLE);
+            if s & IIC_ENABLE_BIT == 0 || s & IIC_INTRP != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn read(&self, reg: usize) -> u32 {
         unsafe { self.regs.add(reg / 4).read_volatile() }
     }
@@ -118,6 +133,7 @@ impl StbDdc {
             return Err(format!("{len} bytes in one transfer, 1 to {MAX_XFER} work"));
         }
         if cond & IIC_NOSTART == 0 {
+            self.wait_idle();
             self.write(IIC_ENABLE, 0);
         }
         self.write(CHIP_ADDRESS, (addr << 1) | u32::from(read));
