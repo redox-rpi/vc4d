@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // ddc: controls the monitor over DDC/CI (redox-rpi#913) through vc4d's
-// /scheme/ddc. The messages come from the vc4-ddcci crate (ddcci/); this
-// file only sends them, waits as the standard asks and retries.
+// /scheme/ddc. The messages, waits and retries are in the vc4-ddcci crate
+// (ddcci/, Monitor in monitor.rs); this file is the command line.
 //
 //   ddc detect                 DDC/CI there? brightness and MCCS version
 //   ddc get <code>             a VCP feature: current and maximum value
@@ -13,103 +13,10 @@
 // 0x-hex or decimal. Power takes on, standby, suspend, off, hard-off or a
 // number. The monitor must have DDC/CI switched on in its menu.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::process::ExitCode;
-use std::thread::sleep;
-use std::time::Duration;
 
 use vc4_ddcci as ddcci;
-
-const DEVICE: &str = "/scheme/ddc";
-const TRIES: usize = 3;
-/// A monitor answers the capability string in at most a few hundred
-/// fragments; this ends a loop with a monitor that never sends the last.
-const MAX_FRAGMENTS: usize = 256;
-
-fn wait(ms: u64) {
-    sleep(Duration::from_millis(ms));
-}
-
-struct Monitor {
-    dev: File,
-}
-
-impl Monitor {
-    fn open() -> Result<Monitor, String> {
-        let dev = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(DEVICE)
-            .map_err(|e| format!("{DEVICE}: {e} (vc4d running, with the EDID read on the Pi 4/400? root?)"))?;
-        Ok(Monitor { dev })
-    }
-
-    fn send(&mut self, msg: &[u8]) -> Result<(), String> {
-        self.dev.write_all(msg).map_err(|e| format!("write: {e} (no monitor, or no DDC/CI)"))
-    }
-
-    fn receive(&mut self, len: usize) -> Result<Vec<u8>, String> {
-        let mut buf = vec![0u8; len];
-        self.dev.read_exact(&mut buf).map_err(|e| format!("read: {e}"))?;
-        Ok(buf)
-    }
-
-    /// Sends `msg`, waits `ms`, reads `len` bytes and hands the payload to
-    /// `parse`; a bad or null reply is tried again.
-    fn ask<T>(
-        &mut self,
-        msg: &[u8],
-        ms: u64,
-        len: usize,
-        parse: impl Fn(&[u8]) -> Result<T, ddcci::Error>,
-    ) -> Result<T, String> {
-        let mut last = String::new();
-        for _ in 0..TRIES {
-            self.send(msg)?;
-            wait(ms);
-            let buf = self.receive(len)?;
-            match ddcci::reply(&buf).and_then(&parse) {
-                Ok(value) => return Ok(value),
-                // A definite answer: no point in asking again.
-                Err(err @ ddcci::Error::Unsupported(_)) => return Err(err.to_string()),
-                Err(err) => last = err.to_string(),
-            }
-            wait(ddcci::WAIT_SET_MS);
-        }
-        Err(last)
-    }
-
-    fn get(&mut self, code: u8) -> Result<ddcci::Vcp, String> {
-        self.ask(&ddcci::get_vcp(code), ddcci::WAIT_GET_MS, ddcci::VCP_REPLY, |p| ddcci::parse_vcp(p, code))
-    }
-
-    fn set(&mut self, code: u8, value: u16) -> Result<(), String> {
-        self.send(&ddcci::set_vcp(code, value))?;
-        wait(ddcci::WAIT_SET_MS);
-        Ok(())
-    }
-
-    fn caps(&mut self) -> Result<String, String> {
-        let mut caps = Vec::new();
-        for _ in 0..MAX_FRAGMENTS {
-            let offset = caps.len() as u16;
-            let data = self.ask(&ddcci::caps_request(offset), ddcci::WAIT_CAPS_MS, ddcci::MAX_REPLY, |p| {
-                ddcci::parse_caps(p, offset).map(<[u8]>::to_vec)
-            })?;
-            if data.is_empty() {
-                // Some monitors end the string with a NUL.
-                while caps.last() == Some(&0) {
-                    caps.pop();
-                }
-                return Ok(String::from_utf8_lossy(&caps).into_owned());
-            }
-            caps.extend_from_slice(&data);
-            wait(ddcci::WAIT_CAPS_MS);
-        }
-        Err(format!("no end after {MAX_FRAGMENTS} fragments"))
-    }
-}
+use vc4_ddcci::monitor::Monitor;
 
 fn describe(vcp: &ddcci::Vcp) -> String {
     let name = ddcci::code_name(vcp.code).map_or(String::new(), |n| format!(" ({n})"));
@@ -161,7 +68,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [cmd] if cmd == "caps" => {
-            println!("{}", mon.caps()?);
+            println!("{}", mon.caps_string()?);
             Ok(())
         }
         _ => Err(String::new()),

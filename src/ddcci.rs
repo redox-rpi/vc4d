@@ -9,7 +9,8 @@
 // (checksums, the waits between them, the replies) are the `ddc` tool's
 // job (ddcci/ crate, src/bin/ddc.rs).
 //
-// A client opens /scheme/ddc (root only). Each write is one I2C write
+// A client opens /scheme/ddc: root, or a member of the group `display`
+// in /etc/group (redox-rpi#917; vc4_ddcci::access). Each write is one I2C write
 // transaction to 0x37 (1 to 32 bytes: the bytes after the address byte,
 // starting with the source address 0x51). Each read is one I2C read
 // transaction of the buffer's length (1 to 64 bytes). A transfer the
@@ -83,8 +84,15 @@ impl SchemeSync for DdcScheme {
         if !matches!(self.handles.get(&dirfd), Some(Handle::Root)) {
             return Err(Error::new(EACCES));
         }
-        // It changes the monitor's settings: root only.
-        if ctx.uid != 0 || !path.trim_matches('/').is_empty() {
+        // It changes the monitor's settings: root and the group display.
+        // The files are read at each open, so a group change needs no
+        // restart.
+        if !path.trim_matches('/').is_empty() {
+            return Err(Error::new(EACCES));
+        }
+        let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        if !vc4_ddcci::access::allowed(ctx.uid, ctx.gid, &group, &passwd) {
             return Err(Error::new(EACCES));
         }
         Ok(OpenResult::ThisScheme { number: self.insert(Handle::Client), flags: NewFdFlags::empty() })
