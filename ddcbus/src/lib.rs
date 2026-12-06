@@ -23,8 +23,6 @@ macro_rules! log {
         println!("{}: {}", $crate::name(), format_args!($($arg)*))
     };
 }
-pub(crate) use log;
-
 pub mod bsc;
 pub mod scheme;
 pub mod stb;

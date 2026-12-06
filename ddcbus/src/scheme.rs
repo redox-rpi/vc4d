@@ -37,7 +37,7 @@ use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior,
 use syscall::error::{EACCES, EBADF, EINVAL, EIO, ENODEV, ENOSYS, Error, Result};
 use syscall::schemev2::NewFdFlags;
 
-use crate::{Bus, log};
+use crate::Bus;
 
 /// The DDC/CI address (8-bit 0x6e/0x6f on the wire).
 const DDCCI_ADDR: u32 = 0x37;

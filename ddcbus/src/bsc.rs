@@ -22,8 +22,6 @@ use std::time::{Duration, Instant};
 
 use fdt::Fdt;
 
-use crate::log;
-
 /// Bus address of BSC2, the HDMI DDC controller, if the devicetree has none.
 pub const DDC_BUS_ADDR: usize = 0x7e80_5000;
 const MAP_SIZE: usize = 0x1000;
