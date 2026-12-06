@@ -572,6 +572,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "vc4-ddcci"
+version = "0.1.0"
+
+[[package]]
 name = "vc4-edid"
 version = "0.1.0"
 
@@ -596,8 +600,11 @@ dependencies = [
  "drm-sys",
  "fdt",
  "orbclient",
+ "redox-scheme",
  "redox_event",
  "redox_syscall",
+ "scheme-utils",
+ "vc4-ddcci",
  "vc4-edid",
  "vc4-hvs",
  "vc4-mode",

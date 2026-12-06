@@ -15,18 +15,22 @@
 // adapter.rs for the files). soc_phys() and ram_bus_offset() come from
 // redox-rpi's rpi-fbd (MIT).
 //
-// Environment: VC4D=off leaves the display to vesad or rpi-fbd.
+// Environment: VC4D=off leaves the display to vesad or rpi-fbd. With
+// VC4D_OPT_IN=1 (images with both drivers, redox-rpi#967) vc4d runs only
+// when DISPLAY_DRIVER=vc4d is set at boot (ddcbus/src/choice.rs).
 // VC4D_FAKE=WIDTHxHEIGHT runs against an HVS in memory (QEMU has none):
 // everything but the picture. VC4D_LOG=1 logs every new display list (the
 // first ones are always logged). VC4D_CHECK=off skips the check without a
 // screen (check.rs) that runs before the handover and watches after it.
-// VC4D_EDID=off skips reading the monitor's EDID over DDC (ddc.rs), which
+// VC4D_EDID=off skips reading the monitor's EDID over DDC (ddcbus/), which
 // runs first, also without an HVS (QEMU with an i2c-ddc device).
+// VC4D_DDCCI=off leaves out /scheme/ddc, DDC/CI transfers to the monitor
+// at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
 // without it vc4d only compares. On the Pi 4 and 400 the EDID read is
 // opt-in (VC4D_EDID=on or /etc/vc4d-edid-on; HDMI0's own I2C controller,
-// ddc_stb.rs); vc4d then compares pixel valve 2 and the HDMI0 timing for
+// ddcbus/src/stb.rs); vc4d then compares pixel valve 2 and the HDMI0 timing for
 // the preferred mode with the firmware's, and with VC4D_MODE=write or
 // /etc/vc4d-mode-write writes them itself when they match (redox-rpi#671).
 // VC4D_MODE=720p (or /etc/vc4d-mode-720p) switches the BCM2711 to
@@ -50,8 +54,6 @@ use crate::hvs::{Gen, Hvs, CHANNELS, HVS_BUS_ADDR};
 
 mod adapter;
 mod check;
-mod ddc;
-mod ddc_stb;
 mod firmware;
 mod irqprobe;
 mod vblank;
@@ -100,6 +102,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     if env::var("VC4D").is_ok_and(|v| v == "off") {
         give_up(daemon, "off (VC4D=off)");
     }
+    // Images with both rpi-fbd and vc4d (redox-rpi#967) start vc4d with
+    // VC4D_OPT_IN=1: it then runs only when DISPLAY_DRIVER=vc4d was chosen
+    // at boot (cmdline.txt), and rpi-fbd has stayed off.
+    if env::var("VC4D_OPT_IN").is_ok_and(|v| v == "1")
+        && vc4_ddcbus::choice::display_driver() != vc4_ddcbus::choice::Driver::Vc4d
+    {
+        give_up(daemon, "not chosen (DISPLAY_DRIVER is not vc4d)");
+    }
 
     let dtb = std::fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let fdt = Fdt::new(&dtb).ok();
@@ -115,11 +125,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             if edid_on { "" } else { ", no EDID (VC4D_EDID=on or /etc/vc4d-edid-on reads it)" }
         );
     }
-    let edid = if env::var("VC4D_EDID").is_ok_and(|v| v == "off") || (vc5 && !edid_on) {
+    let bus = if env::var("VC4D_EDID").is_ok_and(|v| v == "off") || (vc5 && !edid_on) {
         None
     } else {
-        ddc::log_edid(fdt.as_ref(), vc5)
+        vc4_ddcbus::open_bus(fdt.as_ref(), vc5)
     };
+    let edid = bus.as_ref().and_then(vc4_ddcbus::log_edid);
+    // After the EDID read the bus belongs to /scheme/ddc (DDC/CI).
+    if let Some(bus) = bus {
+        if env::var("VC4D_DDCCI").is_ok_and(|v| v == "off") {
+            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
+        } else {
+            vc4_ddcbus::scheme::start(bus);
+        }
+    }
     let bus_addr = fdt
         .as_ref()
         .and_then(|fdt| fdt.find_compatible(&["brcm,bcm2711-hvs", "brcm,bcm2835-hvs"]))
@@ -397,15 +416,7 @@ fn parse_size(value: &str) -> Option<(u32, u32)> {
 /// The CPU physical address of a peripheral's bus address, through `/soc`'s
 /// ranges.
 fn soc_phys(fdt: &Fdt, bus_addr: usize) -> usize {
-    fdt.find_node("/soc")
-        .and_then(|soc| soc.ranges())
-        .and_then(|mut ranges| {
-            ranges.find(|r| {
-                r.child_bus_address <= bus_addr && bus_addr - r.child_bus_address < r.size
-            })
-        })
-        .map(|r| r.parent_bus_address + (bus_addr - r.child_bus_address))
-        .unwrap_or(bus_addr)
+    vc4_ddcbus::soc_phys(fdt, bus_addr)
 }
 
 /// Bus address minus physical address of RAM, from the first entry of

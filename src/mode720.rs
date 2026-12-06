@@ -318,7 +318,7 @@ struct Base {
 
 /// SCDC version and status flags 0, if the monitor answers at 0x54.
 fn scdc(fdt: &Fdt) -> Result<(u8, u8), String> {
-    let ddc = crate::ddc_stb::StbDdc::open(fdt)?;
+    let ddc = vc4_ddcbus::stb::StbDdc::open(fdt)?;
     let (mut version, mut flags) = ([0u8; 1], [0u8; 1]);
     ddc.read_reg(SCDC_ADDR, SCDC_SINK_VERSION, &mut version)?;
     ddc.read_reg(SCDC_ADDR, SCDC_STATUS_FLAGS_0, &mut flags)?;
@@ -420,7 +420,7 @@ fn verify(hw: Hw, target: &Target, t: &Timing, base: &Base, what: &str) -> bool 
         b.hd.rd(HD_VID_CTL)
     );
     // 4. The monitor on DDC: EDID, and SCDC lock status where it has one.
-    match crate::ddc_stb::StbDdc::open(fdt) {
+    match vc4_ddcbus::stb::StbDdc::open(fdt) {
         Ok(ddc) => {
             let mut block = [0u8; 128];
             match ddc.read_edid(0, &mut block) {

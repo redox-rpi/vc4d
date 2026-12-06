@@ -13,6 +13,11 @@
 // so one transfer moves up to 32 bytes. As on the BCM283x, the offset is
 // written in one transfer and the bytes are read in the next ones: EDID
 // EEPROMs keep counting from the last offset.
+//
+// DDC/CI (redox-rpi#913) needs reads longer than 32 bytes in one I2C
+// transaction (a capability fragment is up to 38). The controller chains
+// transfers like Linux's i2c-brcmstb: NOSTOP on all but the last, NOSTART
+// on all but the first.
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +43,8 @@ const CTL_DIV_CLK: u32 = 1 << 7;
 const IIC_ENABLE_BIT: u32 = 1 << 0;
 const IIC_INTRP: u32 = 1 << 1;
 const IIC_NOACK: u32 = 1 << 2;
+const IIC_NOSTOP: u32 = 1 << 4;
+const IIC_NOSTART: u32 = 1 << 5;
 // CTLHI: four bytes per data register.
 const CTLHI_DATA_REG_SIZE: u32 = 1 << 6;
 
@@ -47,6 +54,7 @@ const AUTOI2C_RELEASE_BSC: u32 = 1 << 1;
 
 const MAX_XFER: usize = 32;
 const TIMEOUT: Duration = Duration::from_millis(200);
+const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Maps `size` bytes at a physical address that need not be page aligned.
 fn map(phys: usize, size: usize, what: &str) -> Result<*mut u32, String> {
@@ -62,6 +70,9 @@ pub struct StbDdc {
     pub phys: usize,
     pub auto_phys: Option<usize>,
 }
+
+// The registers are only touched through the Bus, by their one owner (vc4d's EDID read, then scheme.rs).
+unsafe impl Send for StbDdc {}
 
 impl StbDdc {
     /// Maps HDMI0's DDC controller (the hdmi0 node's `ddc` phandle) and
@@ -89,6 +100,20 @@ impl StbDdc {
         Ok(ddc)
     }
 
+    /// Waits up to IDLE_WAIT while a transfer of someone else (the
+    /// firmware) runs: ENABLE set and INTRP not yet (redox-rpi#958). A
+    /// transfer that never ends is cut off after that, as before.
+    fn wait_idle(&self) {
+        let start = Instant::now();
+        while start.elapsed() < IDLE_WAIT {
+            let s = self.read(IIC_ENABLE);
+            if s & IIC_ENABLE_BIT == 0 || s & IIC_INTRP != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
     fn read(&self, reg: usize) -> u32 {
         unsafe { self.regs.add(reg / 4).read_volatile() }
     }
@@ -97,19 +122,20 @@ impl StbDdc {
         unsafe { self.regs.add(reg / 4).write_volatile(value) }
     }
 
-    /// One transfer: `tx` to the device, or `rx.len()` bytes from it.
-    fn transfer(&self, tx: &[u8], rx: Option<&mut [u8]>) -> Result<(), String> {
-        self.transfer_at(EDID_ADDR, tx, rx)
-    }
-
-    /// One transfer with the device at 7-bit address `addr`.
-    fn transfer_at(&self, addr: u32, tx: &[u8], rx: Option<&mut [u8]>) -> Result<(), String> {
+    /// One transfer: `tx` to the device at `addr`, or `rx.len()` bytes
+    /// from it. `cond` holds IIC_NOSTART / IIC_NOSTOP for chained parts.
+    fn transfer(&self, addr: u32, tx: &[u8], rx: Option<&mut [u8]>, cond: u32) -> Result<(), String> {
         let (len, read) = match &rx {
             Some(buf) => (buf.len(), true),
             None => (tx.len(), false),
         };
-        assert!(len > 0 && len <= MAX_XFER);
-        self.write(IIC_ENABLE, 0);
+        if len == 0 || len > MAX_XFER {
+            return Err(format!("{len} bytes in one transfer, 1 to {MAX_XFER} work"));
+        }
+        if cond & IIC_NOSTART == 0 {
+            self.wait_idle();
+            self.write(IIC_ENABLE, 0);
+        }
         self.write(CHIP_ADDRESS, (addr << 1) | u32::from(read));
         for (i, chunk) in tx.chunks(4).enumerate() {
             let word = chunk.iter().enumerate().fold(0u32, |w, (j, &b)| w | (u32::from(b) << (8 * j)));
@@ -118,7 +144,7 @@ impl StbDdc {
         self.write(CNT_REG, len as u32);
         let dtf = if read { CTL_DTF_READ } else { CTL_DTF_WRITE };
         self.write(CTL_REG, CTL_SCL_390K | CTL_DIV_CLK | dtf);
-        self.write(IIC_ENABLE, IIC_ENABLE_BIT);
+        self.write(IIC_ENABLE, cond | IIC_ENABLE_BIT);
 
         let start = Instant::now();
         let status = loop {
@@ -132,8 +158,10 @@ impl StbDdc {
             }
             std::hint::spin_loop();
         };
-        self.write(IIC_ENABLE, 0);
+        // Keep NOSTOP while a chained transfer goes on (as i2c-brcmstb).
+        self.write(IIC_ENABLE, cond & IIC_NOSTOP);
         if status & IIC_NOACK != 0 {
+            self.write(IIC_ENABLE, 0);
             return Err(format!("no acknowledge (no monitor, or it does not answer at {addr:#04x})"));
         }
         if let Some(buf) = rx {
@@ -149,13 +177,18 @@ impl StbDdc {
 
     /// Reads `buf.len()` bytes of the EDID from `offset` (0 or 128).
     pub fn read_edid(&self, offset: u8, buf: &mut [u8]) -> Result<(), String> {
-        self.transfer(&[offset], None).map_err(|e| format!("offset {offset}: {e}"))?;
+        self.transfer(EDID_ADDR, &[offset], None, 0).map_err(|e| format!("offset {offset}: {e}"))?;
         let mut at = usize::from(offset);
         for chunk in buf.chunks_mut(MAX_XFER) {
-            self.transfer(&[], Some(chunk)).map_err(|e| format!("read at {at}: {e}"))?;
+            self.transfer(EDID_ADDR, &[], Some(chunk), 0).map_err(|e| format!("read at {at}: {e}"))?;
             at += chunk.len();
         }
         Ok(())
+    }
+
+    /// One write transaction of up to 32 bytes to `addr`.
+    pub fn write_to(&self, addr: u32, tx: &[u8]) -> Result<(), String> {
+        self.transfer(addr, tx, None, 0)
     }
 
     /// Reads `buf.len()` bytes from register `offset` of the device at
@@ -163,7 +196,24 @@ impl StbDdc {
     /// of HDMI 2.0 monitors (0x54), whose status flags say whether the
     /// monitor locks onto the clock and the three data channels.
     pub fn read_reg(&self, addr: u8, offset: u8, buf: &mut [u8]) -> Result<(), String> {
-        self.transfer_at(u32::from(addr), &[offset], None)?;
-        self.transfer_at(u32::from(addr), &[], Some(buf))
+        self.write_to(u32::from(addr), &[offset])?;
+        self.read_from(u32::from(addr), buf)
+    }
+
+    /// One read transaction from `addr`; longer than 32 bytes in chained
+    /// transfers without a stop or a new start in between.
+    pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
+        let parts = buf.len().div_ceil(MAX_XFER);
+        for (i, chunk) in buf.chunks_mut(MAX_XFER).enumerate() {
+            let mut cond = 0;
+            if i > 0 {
+                cond |= IIC_NOSTART;
+            }
+            if i + 1 < parts {
+                cond |= IIC_NOSTOP;
+            }
+            self.transfer(addr, &[], Some(chunk), cond)?;
+        }
+        Ok(())
     }
 }
