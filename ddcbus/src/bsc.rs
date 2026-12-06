@@ -90,7 +90,7 @@ impl Ddc {
     fn wait_idle(&self) {
         let start = Instant::now();
         while self.read(S) & S_TA != 0 && start.elapsed() < IDLE_WAIT {
-            std::thread::sleep(Duration::from_millis(1));
+            std::hint::spin_loop();
         }
     }
 

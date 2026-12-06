@@ -110,7 +110,7 @@ impl StbDdc {
             if s & IIC_ENABLE_BIT == 0 || s & IIC_INTRP != 0 {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::hint::spin_loop();
         }
     }
 

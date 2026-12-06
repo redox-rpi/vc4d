@@ -133,7 +133,7 @@ impl DdcScheme {
                 Err(err) if tries >= self.options.retries => return Err(err),
                 Err(_) => {
                     tries += 1;
-                    std::thread::sleep(self.options.pause);
+                    pause(self.options.pause);
                 }
             }
         }
@@ -191,6 +191,15 @@ impl SchemeSync for DdcScheme {
 
     fn on_close(&mut self, id: usize) {
         self.handles.remove(&id);
+    }
+}
+
+/// Waits `time` by watching the clock, as the controllers do: in QEMU a
+/// thread::sleep in ddcd did not come back (redox-rpi#958).
+fn pause(time: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < time {
+        std::hint::spin_loop();
     }
 }
 
