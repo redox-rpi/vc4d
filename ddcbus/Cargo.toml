@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "vc4-ddcbus"
+description = "The Raspberry Pi's HDMI DDC bus (BSC2, BCM2711 HDMI I2C) and /scheme/ddc, shared by vc4d and ddcd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+# Same base commit as vc4d (config/upstream.lock in redox-rpi).
+[dependencies]
+vc4-edid = { path = "../edid" }
+vc4-ddcci = { path = "../ddcci" }
+common = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "eddcaa21fb2d11b4a6bd64478e0639153266dc04" }
+fdt = { git = "https://github.com/repnop/fdt.git", rev = "059bb23" }
+redox-scheme = { version = "0.12.0", default-features = false }
+redox_syscall = { version = "0.9.5", features = ["std"] }

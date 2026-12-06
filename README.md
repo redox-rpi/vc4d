@@ -8,8 +8,23 @@ Display and 3D drivers for the Broadcom VideoCore GPUs of the Raspberry Pi on
 |---|---|---|
 | `vc4d` | Display driver: HVS planes, modes and flips behind Redox's graphics interface | Pi 3, 3B+, Zero 2 W (HVS4); Pi 4, 400 (HVS5) |
 | `vc4shot` | Saves the picture on the screen as a PPM file | the same |
+| `ddc` | Monitor control over DDC/CI (brightness, contrast, input, volume, power) through vc4d's `/scheme/ddc` | the same |
+| `monitor` | Orbital app for the same: input switch, brightness and volume sliders, standby | the same |
 | `v3dprobe` | V3D bring-up and interface probe | Pi 4, 400 (V3D 4.2) |
 | `v3dd` | V3D render driver: buffer objects, jobs, sync objects; the `v3d` DRM device for libdrm and Mesa | Pi 4, 400 (V3D 4.2) |
+
+`ddc detect`, `ddc get brightness`, `ddc set brightness 30`,
+`ddc set power standby` and `ddc caps` talk to the monitor;
+`ddc set brightness +10` steps from the current value and
+`ddc set input #2` picks the monitor's second input, so a hot key does the
+same on any monitor. The
+`monitor` app does the same with buttons and sliders. Its Rename button
+names the inputs ("Mac", "Pi 400"); the names are kept per user in
+`~/.config/monitor-inputs`. Root and the
+members of the group `display` may use them. It
+needs DDC/CI switched on in the monitor's menu, and on the Pi 4 and 400
+vc4d's EDID read (`/etc/vc4d-edid-on`), which hands the bus to vc4d
+([redox-rpi#913](https://github.com/redox-rpi/redox-rpi/issues/913)).
 
 How each part works, and what it does not do yet, is in the header of its
 source file and in the plan issues:
@@ -33,12 +48,14 @@ redox-rpi cookbook.
 
 The parts without Redox dependencies are crates that build and test on any
 host with stable Rust: `hvs/` (HVS registers, display lists, scaler),
-`edid/` (EDID parser) and `mode/` (pixel valve and HDMI timing).
+`edid/` (EDID parser), `mode/` (pixel valve and HDMI timing) and `ddcci/`
+(DDC/CI messages for `ddc`).
 
 ```
 cd hvs && cargo test
 cd edid && cargo test
 cd mode && cargo test
+cd ddcci && cargo test
 ```
 
 CI runs the `hvs` and `edid` tests and clippy on every push
