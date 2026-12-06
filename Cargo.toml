@@ -9,12 +9,16 @@ license = "GPL-2.0-only"
 # The Redox driver crates come from upstream base; redox-rpi does not patch
 # them. Branch g4-prime (G4 step 2, redox-rpi#670, spike): base 59a2abbe,
 # three commits after the base redox-rpi pins, for upstream's PRIME export
-# in driver-graphics. redox-scheme comes from git as in that base.
+# in driver-graphics. redox-scheme comes from git as in that base. ddcbus/
+# takes common from the same base, so there is one copy of common (its
+# memory root fd, set by common::init).
 [dependencies]
-orbclient = { version = "0.4.6", default-features = false, features = ["std"] }
+orbclient = { version = "0.4.6", default-features = false, features = ["std", "unifont"] }
 vc4-hvs = { path = "hvs" }
 vc4-edid = { path = "edid" }
 vc4-mode = { path = "mode" }
+vc4-ddcci = { path = "ddcci" }
+vc4-ddcbus = { path = "ddcbus" }
 common = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "59a2abbec4ab0e9f17a4b12ff7dcf57d72cc9ccd" }
 daemon = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "59a2abbec4ab0e9f17a4b12ff7dcf57d72cc9ccd" }
 driver-graphics = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "59a2abbec4ab0e9f17a4b12ff7dcf57d72cc9ccd" }

@@ -114,7 +114,7 @@ source = "git+https://gitlab.redox-os.org/redox-os/base.git?rev=59a2abbec4ab0e9f
 dependencies = [
  "libc",
  "libredox 0.2.0",
- "redox-scheme",
+ "redox-scheme 0.13.0",
  "redox_syscall",
 ]
 
@@ -132,7 +132,7 @@ dependencies = [
  "libredox 0.2.0",
  "log",
  "redox-ioctl",
- "redox-scheme",
+ "redox-scheme 0.13.0",
  "redox_syscall",
  "scheme-utils",
 ]
@@ -276,7 +276,7 @@ dependencies = [
  "libredox 0.2.0",
  "log",
  "orbclient 0.4.7",
- "redox-scheme",
+ "redox-scheme 0.13.0",
  "redox_syscall",
  "scheme-utils",
 ]
@@ -457,6 +457,16 @@ dependencies = [
 
 [[package]]
 name = "redox-scheme"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c965a2cf25eaf2bab12a7aa83165b018b880293ce1005ab76eb9ab795cc89c"
+dependencies = [
+ "libredox 0.1.25",
+ "redox_syscall",
+]
+
+[[package]]
+name = "redox-scheme"
 version = "0.13.0"
 source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
 dependencies = [
@@ -508,7 +518,7 @@ version = "0.0.0"
 source = "git+https://gitlab.redox-os.org/redox-os/base.git?rev=59a2abbec4ab0e9f17a4b12ff7dcf57d72cc9ccd#59a2abbec4ab0e9f17a4b12ff7dcf57d72cc9ccd"
 dependencies = [
  "libredox 0.2.0",
- "redox-scheme",
+ "redox-scheme 0.13.0",
  "redox_syscall",
 ]
 
@@ -592,6 +602,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "vc4-ddcbus"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "fdt",
+ "redox-scheme 0.12.0",
+ "redox_syscall",
+ "vc4-ddcci",
+ "vc4-edid",
+]
+
+[[package]]
+name = "vc4-ddcci"
+version = "0.1.0"
+
+[[package]]
 name = "vc4-edid"
 version = "0.1.0"
 
@@ -616,10 +642,12 @@ dependencies = [
  "drm-sys",
  "fdt",
  "orbclient 0.4.6",
- "redox-scheme",
+ "redox-scheme 0.13.0",
  "redox_event",
  "redox_syscall",
  "scheme-utils",
+ "vc4-ddcbus",
+ "vc4-ddcci",
  "vc4-edid",
  "vc4-hvs",
  "vc4-mode",
