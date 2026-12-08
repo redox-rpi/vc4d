@@ -16,7 +16,8 @@ Display and 3D drivers for the Broadcom VideoCore GPUs of the Raspberry Pi on
 `ddc detect`, `ddc get brightness`, `ddc set brightness 30`,
 `ddc set power standby` and `ddc caps` talk to the monitor;
 `ddc set brightness +10` steps from the current value and
-`ddc set input #2` picks the monitor's second input, so a hot key does the
+`ddc set input #2` picks the monitor's second input (in ion, where `#`
+starts a comment, `'#2'` or `ddc set input pos:2`), so a hot key does the
 same on any monitor. The
 `monitor` app does the same with buttons and sliders. Its Rename button
 names the inputs ("Mac", "Pi 400"); the names are kept per user in

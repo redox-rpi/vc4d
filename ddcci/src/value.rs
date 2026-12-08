@@ -2,9 +2,10 @@
 //
 // The value of `ddc set` (redox-rpi#936): a number or name as before, a
 // step from the current value ("+10", "-10"), or for the input the n-th
-// input the monitor lists ("#2"), in the order of the monitor app's
-// buttons and keys 1 to 9. Steps and list positions let a hot key do the
-// same on any monitor.
+// input the monitor lists ("#2", or "pos:2" where a shell takes `#` for a
+// comment, as ion does), in the order of the monitor app's buttons and
+// keys 1 to 9. Steps and list positions let a hot key do the same on any
+// monitor.
 
 /// What `ddc set <code> <value>` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +21,7 @@ pub enum Target {
 /// Parses a `ddc set` value for a VCP code.
 pub fn parse(code: u8, s: &str) -> Option<Target> {
     let s = s.trim();
-    if let Some(n) = s.strip_prefix('#') {
+    if let Some(n) = s.strip_prefix('#').or_else(|| s.strip_prefix("pos:")) {
         let n: usize = n.parse().ok()?;
         return (code == 0x60 && n >= 1).then_some(Target::Input(n));
     }
@@ -54,11 +55,14 @@ mod tests {
         assert_eq!(parse(0x10, "+10"), Some(Target::Step(10)));
         assert_eq!(parse(0x10, "-10"), Some(Target::Step(-10)));
         assert_eq!(parse(0x60, "#2"), Some(Target::Input(2)));
+        assert_eq!(parse(0x60, "pos:2"), Some(Target::Input(2)));
         assert_eq!(parse(0x60, "15"), Some(Target::Set(15)));
         assert_eq!(parse(0x60, "0x11"), Some(Target::Set(17)));
         assert_eq!(parse(0xd6, "standby"), Some(Target::Set(2)));
         assert_eq!(parse(0x10, "#2"), None, "list positions only for the input");
         assert_eq!(parse(0x60, "#0"), None);
+        assert_eq!(parse(0x10, "pos:2"), None);
+        assert_eq!(parse(0x60, "pos:"), None);
         assert_eq!(parse(0x10, "+x"), None);
         assert_eq!(parse(0x10, "-"), None);
     }
