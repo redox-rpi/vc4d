@@ -103,12 +103,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         give_up(daemon, "off (VC4D=off)");
     }
     // Images with both rpi-fbd and vc4d (redox-rpi#967) start vc4d with
-    // VC4D_OPT_IN=1: it then runs only when DISPLAY_DRIVER=vc4d was chosen
-    // at boot (cmdline.txt), and rpi-fbd has stayed off.
+    // VC4D_OPT_IN=1: it then runs only when it is the chosen driver
+    // (DISPLAY_DRIVER=vc4d in cmdline.txt, or unset on the BCM2711), and
+    // rpi-fbd has stayed off.
     if env::var("VC4D_OPT_IN").is_ok_and(|v| v == "1")
         && vc4_ddcbus::choice::display_driver() != vc4_ddcbus::choice::Driver::Vc4d
     {
-        give_up(daemon, "not chosen (DISPLAY_DRIVER is not vc4d)");
+        give_up(daemon, "not chosen (DISPLAY_DRIVER, or rpi-fb by default on this board)");
     }
 
     let dtb = std::fs::read("/scheme/kernel.dtb").unwrap_or_default();
