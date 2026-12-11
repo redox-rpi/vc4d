@@ -114,6 +114,14 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         r.report(false, "buffers in contiguous memory");
         return false;
     };
+    // Test 939 (debug only): where the check's DMA buffers lie.
+    println!(
+        "vc4d: check: dma screen phys {:#x} ({} bytes), cursor phys {:#x}, bus offset {:#x}",
+        screen.physical(),
+        width * height * 4,
+        cursor.physical(),
+        ram_bus_offset
+    );
     // Eight colour bars, and a white cursor square with a black edge.
     const BARS: [u32; 8] = [
         0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000,
