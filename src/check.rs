@@ -134,6 +134,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         let edge = x < 2 || y < 2 || x >= 62 || y >= 62;
         *pixel = if edge { 0xff000000 } else { 0xffffffff };
     }
+    println!("vc4d: check: dma fill done (Test 939 debug)");
     let primary = Plane {
         bus: (screen.physical() + ram_bus_offset) as u32,
         pitch: (width * 4) as u32,
@@ -156,7 +157,9 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
     };
     let moves = [(16, 16), (channel.width / 2, channel.height / 2)];
 
+    println!("vc4d: check: clearing HVS errors (Test 939 debug, first HVS register write)");
     hvs.clear_errors(index);
+    println!("vc4d: check: HVS errors cleared (Test 939 debug)");
     for (n, &(x, y)) in moves.iter().enumerate() {
         let list = hvs.list(&[primary, at(x, y)]);
         let slot = CHECK_SLOTS[n % 2];
