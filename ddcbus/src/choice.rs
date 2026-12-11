@@ -3,7 +3,7 @@
 // The display driver chosen at boot (redox-rpi#967). Images ship rpi-fbd
 // and vc4d; `DISPLAY_DRIVER=vc4d` in cmdline.txt picks vc4d, `rpi-fb`
 // picks rpi-fbd. Unset, the board decides: vc4d on the BCM2711 (Pi 4 and
-// 400), rpi-fbd on the BCM283x. rpi-fbd starts from the initfs, before /etc is
+// 400) when the firmware read an EDID at boot, rpi-fbd otherwise. rpi-fbd starts from the initfs, before /etc is
 // there, so the choice is a boot key like rpi-fbd's RPI_FB: the
 // environment first, else the firmware's command line, which this asks
 // for through rpi-firmwared's property file (as rpi-fbd does).
@@ -19,6 +19,7 @@ const RESPONSE_OK: u32 = 0x8000_0000;
 const TAG_RESPONSE: u32 = 1 << 31;
 const TAG_GET_COMMAND_LINE: u32 = 0x0005_0001;
 const TAG_GET_BOARD_REVISION: u32 = 0x0001_0002;
+const TAG_GET_EDID_BLOCK: u32 = 0x0003_0020;
 /// Room for the command line, in words: what fits next to the headers in
 /// rpi-firmwared's 256-word message buffer.
 const COMMAND_LINE_WORDS: usize = 240;
@@ -60,6 +61,23 @@ fn board_revision() -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
+/// True if the firmware reads EDID block 0 (a monitor was there at boot;
+/// the firmware then enabled the HDMI channel that vc4d takes over).
+fn monitor_at_boot() -> bool {
+    // Answer: block number, status (0: read), 128 bytes of EDID.
+    property(TAG_GET_EDID_BLOCK, 2 + 32).is_some_and(|b| {
+        b.get(4..8) == Some(&[0, 0, 0, 0][..]) && b.get(8..136).is_some_and(valid_edid)
+    })
+}
+
+/// EDID block 0 with its header and checksum, as rpi-fbd checks it, so that
+/// both drivers agree on "a monitor at boot".
+pub fn valid_edid(block: &[u8]) -> bool {
+    block.len() >= 128
+        && block[..8] == [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]
+        && block[..128].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0
+}
+
 /// True on a BCM2711 (Pi 4, Pi 400, CM4): a new-style revision code
 /// (bit 23) with processor 3.
 pub fn is_bcm2711(revision: u32) -> bool {
@@ -84,17 +102,26 @@ pub enum Driver {
     Vc4d,
 }
 
-/// The driver for a boot key and a board revision. Unset or empty: vc4d on
-/// the BCM2711 (redox-rpi#667: vc4d is the Pi 4/400's display driver),
-/// rpi-fbd elsewhere and when the revision is unknown. `rpi-fb` and `vc4d`
+/// The driver for a boot key, a board revision and whether the firmware
+/// read an EDID at boot. Unset or empty: vc4d on the BCM2711 with a monitor
+/// at boot (redox-rpi#667: vc4d is the Pi 4/400's display driver; it keeps
+/// the display the firmware enabled, so it needs one), rpi-fbd elsewhere:
+/// on the BCM283x, with no monitor at boot (rpi-fbd draws the console
+/// anyway and follows a monitor plugged in later), and when the revision is
+/// unknown. `rpi-fb` and `vc4d`
 /// choose that driver; anything else is unknown and means rpi-fbd. The
 /// second value is the reason, for the log. rpi-fbd decides the same way
 /// (redox-rpi experiment rpi-fb, base 0079).
-pub fn choose(key: Option<&str>, revision: Option<u32>) -> (Driver, &'static str) {
+pub fn choose(key: Option<&str>, revision: Option<u32>, monitor: bool) -> (Driver, &'static str) {
     match key {
         Some("vc4d") => (Driver::Vc4d, "DISPLAY_DRIVER=vc4d"),
         Some("rpi-fb") => (Driver::RpiFb, "DISPLAY_DRIVER=rpi-fb"),
-        None | Some("") if revision.is_some_and(is_bcm2711) => (Driver::Vc4d, "the default on the BCM2711"),
+        None | Some("") if revision.is_some_and(is_bcm2711) && monitor => {
+            (Driver::Vc4d, "the default on the BCM2711 with a monitor at boot")
+        }
+        None | Some("") if revision.is_some_and(is_bcm2711) => {
+            (Driver::RpiFb, "no monitor at boot (no EDID), rpi-fb follows a later one")
+        }
         None | Some("") => (Driver::RpiFb, "the default on this board"),
         Some(_) => (Driver::RpiFb, "DISPLAY_DRIVER is unknown"),
     }
@@ -103,11 +130,14 @@ pub fn choose(key: Option<&str>, revision: Option<u32>) -> (Driver, &'static str
 /// The driver chosen at boot, logged when the key is unknown.
 pub fn display_driver() -> Driver {
     let key = boot_key("DISPLAY_DRIVER");
-    let revision = match key.as_deref() {
-        None | Some("") => board_revision(),
-        _ => None,
+    let (revision, monitor) = match key.as_deref() {
+        None | Some("") => {
+            let revision = board_revision();
+            (revision, revision.is_some_and(is_bcm2711) && monitor_at_boot())
+        }
+        _ => (None, false),
     };
-    let (driver, why) = choose(key.as_deref(), revision);
+    let (driver, why) = choose(key.as_deref(), revision, monitor);
     if let Some(other) = key.as_deref().filter(|k| !matches!(*k, "" | "vc4d" | "rpi-fb")) {
         log!("DISPLAY_DRIVER={other} is unknown, rpi-fb");
     } else {
@@ -130,17 +160,35 @@ mod tests {
         assert!(is_bcm2711(PI400) && is_bcm2711(PI4B));
         assert!(!is_bcm2711(PI3BP) && !is_bcm2711(ZERO2W));
         assert!(!is_bcm2711(0x0013)); // old-style code (Pi 1 B+)
-        assert_eq!(choose(None, Some(PI400)).0, Driver::Vc4d);
-        assert_eq!(choose(Some(""), Some(PI4B)).0, Driver::Vc4d);
-        assert_eq!(choose(None, Some(PI3BP)).0, Driver::RpiFb);
-        assert_eq!(choose(None, Some(ZERO2W)).0, Driver::RpiFb);
-        assert_eq!(choose(None, None).0, Driver::RpiFb);
+        assert_eq!(choose(None, Some(PI400), true).0, Driver::Vc4d);
+        assert_eq!(choose(Some(""), Some(PI4B), true).0, Driver::Vc4d);
+        assert_eq!(choose(None, Some(PI3BP), true).0, Driver::RpiFb);
+        assert_eq!(choose(None, Some(ZERO2W), true).0, Driver::RpiFb);
+        assert_eq!(choose(None, None, false).0, Driver::RpiFb);
+    }
+
+    #[test]
+    fn no_monitor_keeps_rpi_fb() {
+        assert_eq!(choose(None, Some(PI400), false).0, Driver::RpiFb);
+        assert_eq!(choose(Some(""), Some(PI4B), false).0, Driver::RpiFb);
+    }
+
+    #[test]
+    fn edid_check() {
+        let mut block = [0u8; 128];
+        block[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let sum = block.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+        block[127] = 0u8.wrapping_sub(sum);
+        assert!(valid_edid(&block));
+        block[20] ^= 1;
+        assert!(!valid_edid(&block));
+        assert!(!valid_edid(&[0u8; 128]));
     }
 
     #[test]
     fn the_key_wins() {
-        assert_eq!(choose(Some("rpi-fb"), Some(PI400)).0, Driver::RpiFb);
-        assert_eq!(choose(Some("vc4d"), Some(PI3BP)).0, Driver::Vc4d);
-        assert_eq!(choose(Some("vesa"), Some(PI400)).0, Driver::RpiFb);
+        assert_eq!(choose(Some("rpi-fb"), Some(PI400), true).0, Driver::RpiFb);
+        assert_eq!(choose(Some("vc4d"), Some(PI3BP), false).0, Driver::Vc4d);
+        assert_eq!(choose(Some("vesa"), Some(PI400), true).0, Driver::RpiFb);
     }
 }

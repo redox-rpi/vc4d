@@ -104,7 +104,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
     // Images with both rpi-fbd and vc4d (redox-rpi#967) start vc4d with
     // VC4D_OPT_IN=1: it then runs only when it is the chosen driver
-    // (DISPLAY_DRIVER=vc4d in cmdline.txt, or unset on the BCM2711), and
+    // (DISPLAY_DRIVER=vc4d in cmdline.txt, or unset on the BCM2711 with a
+    // monitor at boot), and
     // rpi-fbd has stayed off.
     if env::var("VC4D_OPT_IN").is_ok_and(|v| v == "1")
         && vc4_ddcbus::choice::display_driver() != vc4_ddcbus::choice::Driver::Vc4d
