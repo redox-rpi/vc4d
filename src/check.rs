@@ -257,5 +257,5 @@ fn debug_939_regs() {
             ("DISPEOLN", 0x18),
         ],
     );
-    dump("armctrl", 0x3f00_b000, &[("ARM_CONTROL0", 0x440), ("ARM_CONTROL1", 0x444)]);
+    dump("armctrl", 0x3f00_b000, &[("ARM_CONTROL0", 0x000), ("ARM_CONTROL1", 0x440), ("ARM_STATUS", 0x444), ("ARM_ERRHALT", 0x448)]);
 }
