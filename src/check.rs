@@ -157,6 +157,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
     };
     let moves = [(16, 16), (channel.width / 2, channel.height / 2)];
 
+    debug_939_regs();
     println!("vc4d: check: clearing HVS errors (Test 939 debug, first HVS register write)");
     hvs.clear_errors(index);
     println!("vc4d: check: HVS errors cleared (Test 939 debug)");
@@ -223,4 +224,38 @@ pub fn watch(hvs: Hvs, channel: Channel, screen: (u32, u32), fake: bool, checkin
             shot::serve(&shown, width, height);
         }
     });
+}
+
+/// Test 939 debug (BCM2837 only, not for merge): HVS globals and the ARM
+/// control block, read before vc4d's first HVS write, for rof vs start.elf.
+fn debug_939_regs() {
+    fn dump(name: &str, phys: usize, regs: &[(&str, usize)]) {
+        match unsafe { common::physmap(phys, 0x1000, common::Prot::RO, common::MemoryType::DeviceMemory) } {
+            Ok(base) => {
+                let base = base as *const u32;
+                let mut line = format!("vc4d: check: debug939 {name} {phys:#x}:");
+                for &(reg, off) in regs {
+                    let v = unsafe { base.add(off / 4).read_volatile() };
+                    line += &format!(" {reg}[{off:#x}]={v:#010x}");
+                }
+                println!("{line}");
+                let _ = unsafe { syscall::funmap(base as usize, 0x1000) };
+            }
+            Err(err) => println!("vc4d: check: debug939 {name} {phys:#x}: cannot map: {err}"),
+        }
+    }
+    dump(
+        "hvs",
+        0x3f40_0000,
+        &[
+            ("DISPCTRL", 0x00),
+            ("DISPSTAT", 0x04),
+            ("DISPID", 0x08),
+            ("DISPECTRL", 0x0c),
+            ("DISPPROF", 0x10),
+            ("DISPDITHER", 0x14),
+            ("DISPEOLN", 0x18),
+        ],
+    );
+    dump("armctrl", 0x3f00_b000, &[("ARM_CONTROL0", 0x440), ("ARM_CONTROL1", 0x444)]);
 }
