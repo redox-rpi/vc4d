@@ -703,15 +703,28 @@ fn grafx_power_on(pm: &Regs, asb: &Regs) -> Result<(), String> {
     ));
     // "If it was already powered on by the fw, leave it that way."
     if g & PM_POWUP == 0 {
+        // Pi test 964: on the first try after boot, no inrush step gave
+        // POWOK within 1 ms; the next call got it at once. So each step
+        // waits 10 ms, and the ramp runs a second time after the switches
+        // were open for 10 ms.
         let mut powok = false;
-        for inrush in 0..=3 {
-            let v = (pm_read(pm, PM_GRAFX) & !PM_INRUSH_MASK) | (inrush << PM_INRUSH_SHIFT) | PM_POWUP;
-            pm_write(pm, PM_GRAFX, v);
-            powok = poll(Duration::from_millis(1), || pm_read(pm, PM_GRAFX) & PM_POWOK != 0);
-            say(&format!("POWUP with inrush step {inrush}: PM_GRAFX {:#x}, power ok {powok}", pm_read(pm, PM_GRAFX)));
-            if powok {
-                break;
+        'ramp: for round in 1..=2 {
+            for inrush in 0..=3 {
+                let v = (pm_read(pm, PM_GRAFX) & !PM_INRUSH_MASK) | (inrush << PM_INRUSH_SHIFT) | PM_POWUP;
+                pm_write(pm, PM_GRAFX, v);
+                let start = Instant::now();
+                powok = poll(Duration::from_millis(10), || pm_read(pm, PM_GRAFX) & PM_POWOK != 0);
+                say(&format!(
+                    "POWUP round {round}, inrush step {inrush}: PM_GRAFX {:#x}, power ok {powok} after {} us",
+                    pm_read(pm, PM_GRAFX),
+                    start.elapsed().as_micros()
+                ));
+                if powok {
+                    break 'ramp;
+                }
             }
+            pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
+            thread::sleep(Duration::from_millis(10));
         }
         if !powok {
             pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
