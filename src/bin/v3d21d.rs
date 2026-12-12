@@ -146,7 +146,14 @@ struct Irq {
 
 impl Irq {
     fn open(path: String) -> std::result::Result<Irq, String> {
-        let file = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|err| format!("{path}: {err}"))?;
+        // Non-blocking: ack() also looks for a token when no event came.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(syscall::O_NONBLOCK as i32)
+            .open(&path)
+            .map_err(|err| format!("{path}: {err}"))?;
         let timer = OpenOptions::new()
             .read(true)
             .write(true)
@@ -213,9 +220,12 @@ enum Handle {
 /// How long V3D took for one half of a job.
 struct Waited {
     time: Duration,
-    /// Wakeups by the interrupt and by the fallback timer.
+    /// Wakeups by the interrupt and by the fallback timer, and events
+    /// left from an earlier wait (an interrupt already taken, a timer
+    /// armed before this wait).
     irqs: u32,
     timers: u32,
+    stale: u32,
     /// Looks at the frame counter without an interrupt.
     spins: u32,
 }
@@ -225,7 +235,7 @@ impl Display for Waited {
         if self.spins > 0 {
             write!(f, "{} us (spin, {} looks)", self.time.as_micros(), self.spins)
         } else {
-            write!(f, "{} us ({} interrupt, {} timer wakeups)", self.time.as_micros(), self.irqs, self.timers)
+            write!(f, "{} us ({} interrupt, {} timer, {} stale wakeups)", self.time.as_micros(), self.irqs, self.timers, self.stale)
         }
     }
 }
@@ -335,10 +345,14 @@ impl Gpu {
     /// interrupt with the fallback timer, or spinning without one.
     fn wait(&mut self, reg: usize, from: u32) -> Option<Waited> {
         let start = Instant::now();
-        let mut w = Waited { time: Duration::ZERO, irqs: 0, timers: 0, spins: 0 };
+        let mut w = Waited { time: Duration::ZERO, irqs: 0, timers: 0, stale: 0, spins: 0 };
         loop {
             if self.v3d.read(reg) & 0xff != from {
                 w.time = start.elapsed();
+                // Done before its event was taken: take the token now, or
+                // the controller keeps the line masked for the next phase
+                // (Pi test 984).
+                self.ack();
                 return Some(w);
             }
             if start.elapsed() > JOB_TIMEOUT {
@@ -354,14 +368,22 @@ impl Gpu {
             match woke {
                 Some(Ok(event)) => match event.user_data {
                     Source::Irq => {
-                        w.irqs += 1;
-                        self.ack();
+                        if self.ack() {
+                            w.irqs += 1;
+                        } else {
+                            w.stale += 1;
+                        }
                     }
                     Source::Time => {
                         irq.armed = false;
                         let mut time = syscall::TimeSpec::default();
                         let _ = irq.timer.read(&mut time);
-                        w.timers += 1;
+                        // Armed in an earlier wait if it fired sooner.
+                        if start.elapsed() + Duration::from_micros(500) >= IRQ_FALLBACK {
+                            w.timers += 1;
+                        } else {
+                            w.stale += 1;
+                        }
                     }
                 },
                 Some(Err(err)) if err.is_interrupt() => {}
@@ -385,8 +407,10 @@ impl Gpu {
         let clock = self.clock();
         self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
         self.v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
-        // Status left from an earlier job would end the wait at once.
+        // Status left from an earlier job would end the wait at once; a
+        // token not given back keeps the line masked.
         self.v3d.write(V3D_INTCTL, V3D_DONE_IRQS);
+        self.ack();
         let before = errstat(self.v3d.read(V3D_ERRSTAT));
         let (bfc, rfc) = (self.v3d.read(V3D_BFC) & 0xff, self.v3d.read(V3D_RFC) & 0xff);
         self.v3d.write(V3D_CT0CA, bcl.0);
