@@ -65,6 +65,13 @@
 //   --fw-settle MS: wait after the firmware's domain (default 5)
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
+//   --watch S: no V3D access, only a log for up to S seconds: once a second
+//     a 10 ms POWUP test (switched off again at once), with the uptime,
+//     PM_GRAFX/IMAGE/RSTC, the clock manager's VPU/H264/ISP/V3D clocks
+//     and the firmware's clocks, temperature, throttle state and governor;
+//     the registers and the firmware state are logged only when they
+//     change. Stops 10 s after the first POWOK. Pi test 969: no POWOK before
+//     about 60 s of uptime; this shows what changes at that moment.
 //   --no-retry: no second power-up after a failed one. By default a failed
 //     power-up is tried again once a second for up to --power-wait S
 //     (default 120) seconds, the watchdog fed in between. Pi test 969: on
@@ -551,6 +558,7 @@ fn main() {
     let hold = number("--hold", 0);
     let retry = !flag("--no-retry");
     let power_wait = number("--power-wait", 120);
+    let watch_secs = number("--watch", 0);
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
@@ -594,6 +602,10 @@ fn main() {
     }
 
     let pm = Regs::map(PM_PHYS, 0x1000, "pm");
+    if watch_secs > 0 {
+        watch(&pm, watch_secs);
+        std::process::exit(0);
+    }
     say(&format!("uptime {}", uptime()));
     pm_dump(&pm, "at start");
     let before = read_v3d_power();
@@ -880,6 +892,80 @@ fn read_v3d_power() -> String {
         Ok(state) => state.trim().to_owned(),
         Err(err) => format!("({err})"),
     }
+}
+
+// drivers/clk/bcm/clk-bcm2835.c: clock manager registers (CTL, DIV).
+const CM_PHYS: usize = 0x3f10_1000;
+const CM_CLOCKS: [(usize, &str); 4] = [(0x008, "VPU"), (0x028, "H264"), (0x030, "ISP"), (0x038, "V3D")];
+
+/// The state that `--watch` logs when it changes.
+fn watch_state(pm: &Regs, cm: &Regs) -> String {
+    let mut parts = vec![format!(
+        "PM GRAFX {:#x} IMAGE {:#x} RSTC {:#x}",
+        pm_read(pm, PM_GRAFX),
+        pm_read(pm, 0x108),
+        pm_read(pm, PM_RSTC)
+    )];
+    for (off, name) in CM_CLOCKS {
+        // CTL bit 4 ENAB, bit 7 BUSY, bits 3:0 source; DIV 12.12 fixed point.
+        parts.push(format!("CM {name} ctl {:#x} div {:#x}", cm.read(off), cm.read(off + 4)));
+    }
+    for file in ["clocks", "throttled"] {
+        parts.push(format!("{file}: {}", firmware_file(file, |_| true)));
+    }
+    // rpi-firmwared's governor: mode, target (min/max ARM clock), switches.
+    parts.push(format!(
+        "governor: {}",
+        firmware_file("governor", |l| l.starts_with("mode") || l.starts_with("target") || l.starts_with("switches"))
+    ));
+    parts.join(" | ")
+}
+
+/// A /scheme/rpi-firmware file on one line, only the lines `keep` takes.
+fn firmware_file(file: &str, keep: impl Fn(&str) -> bool) -> String {
+    let text = fs::read_to_string(format!("/scheme/rpi-firmware/{file}")).unwrap_or_else(|e| format!("({e})"));
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && keep(l)).collect();
+    lines.join("; ")
+}
+
+/// `--watch`: once a second a short POWUP test, and what changed.
+fn watch(pm: &Regs, secs: u32) {
+    let cm = Regs::map(CM_PHYS, 0x1000, "cm");
+    let start = Instant::now();
+    let mut last = String::new();
+    let mut first_ok: Option<Instant> = None;
+    say(&format!("watch: up to {secs} s, uptime {}", uptime()));
+    while start.elapsed() < Duration::from_secs(secs.into()) {
+        let state = watch_state(pm, &cm);
+        if state != last {
+            say(&format!("watch: uptime {} state {state}", uptime()));
+            last = state;
+        }
+        let g = pm_read(pm, PM_GRAFX);
+        let result = if g & PM_POWUP != 0 {
+            "POWUP already set".to_string()
+        } else {
+            pm_write(pm, PM_GRAFX, g & !PM_MEMREP & !PM_INRUSH_MASK | PM_POWUP);
+            let t = Instant::now();
+            let ok = poll(Duration::from_millis(10), || pm_read(pm, PM_GRAFX) & PM_POWOK != 0);
+            let us = t.elapsed().as_micros();
+            pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
+            if ok && first_ok.is_none() {
+                first_ok = Some(Instant::now());
+            }
+            format!("POWOK {ok} after {us} us")
+        };
+        say(&format!(
+            "watch: uptime {} {result}, temperature {}",
+            uptime(),
+            firmware_file("temperature", |_| true)
+        ));
+        if first_ok.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    say(&format!("watch: done, uptime {}, final state {}", uptime(), watch_state(pm, &cm)));
 }
 
 /// Set while a power-up is retried, so the retries do not flood the log.
