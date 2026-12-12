@@ -65,6 +65,10 @@
 //   --fw-settle MS: wait after the firmware's domain (default 5)
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
+//   --no-retry: no second power-up after a failed one. By default a failed
+//     power-up is tried again up to 3 times, POWUP open for 0.2, 1 and 2 s
+//     before each (Pi test 967: the first power-up after a cold boot gets
+//     no POWOK, the next call, a new process, gets it in 3 us)
 //
 // The first V3D accesses can hang the bus (a block without power or clock),
 // so v3d21probe arms the PM watchdog (Linux's bcm2835_wdt) for
@@ -541,6 +545,7 @@ fn main() {
     let use_firmware = flag("--firmware");
     let fw_settle = number("--fw-settle", 5);
     let hold = number("--hold", 0);
+    let retry = !flag("--no-retry");
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
@@ -616,11 +621,25 @@ fn main() {
     let mut grafx_done = false;
     if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
         say(&format!("V3D_IDENT0 {:#010x}: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
-        match grafx_power_on(&pm, &asb, hold) {
-            Ok(()) => grafx_done = true,
-            Err(why) => {
-                say(&format!("GRAFX power on: {why}"));
-                pm_dump(&pm, "after the failed power on");
+        let gaps: &[u64] = if retry { &[200, 1000, 2000] } else { &[] };
+        let mut attempt = 0;
+        loop {
+            match grafx_power_on(&pm, &asb, hold) {
+                Ok(()) => {
+                    grafx_done = true;
+                    if attempt > 0 {
+                        say(&format!("GRAFX power on: worked on retry {attempt}"));
+                    }
+                    break;
+                }
+                Err(why) => {
+                    say(&format!("GRAFX power on: {why}"));
+                    pm_dump(&pm, "after the failed power on");
+                    let Some(&gap) = gaps.get(attempt) else { break };
+                    attempt += 1;
+                    say(&format!("retry {attempt} after {gap} ms with POWUP open"));
+                    thread::sleep(Duration::from_millis(gap));
+                }
             }
         }
     }
@@ -708,7 +727,16 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// bcm2835_power_power_on(PM_GRAFX), then bcm2835_asb_power_on() for V3D.
 /// PM power registers around GRAFX (bcm2835-power.c names).
 fn pm_dump(pm: &Regs, when: &str) {
-    let regs = [(0x100, "GNRIC"), (0x104, "AUDIO"), (0x108, "IMAGE"), (0x10c, "GRAFX"), (0x110, "PROC")];
+    let regs = [
+        (PM_RSTC, "RSTC"),
+        (0x20, "RSTS"),
+        (PM_WDOG, "WDOG"),
+        (0x100, "GNRIC"),
+        (0x104, "AUDIO"),
+        (0x108, "IMAGE"),
+        (0x10c, "GRAFX"),
+        (0x110, "PROC"),
+    ];
     let text: Vec<String> = regs.iter().map(|(off, name)| format!("{name} {:#x}", pm_read(pm, *off))).collect();
     say(&format!("PM {when}: {}", text.join(", ")));
 }
