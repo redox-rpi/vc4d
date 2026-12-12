@@ -15,14 +15,17 @@
 //   bcm2835_asb_power_on() (V3D reset released, then the async bridges
 //   opened, master first). Pi test 960: the firmware's V3D domain reads
 //   "on" after SET_DOMAIN_STATE, but PM_GRAFX stays 0x1000 (PM_ENAB only)
-//   and V3D reads 0xdeadbeef. Pi test 966: after the firmware's V3D domain
-//   is switched on (it sets PM_IMAGE bit 7, not GRAFX), POWUP never gets
-//   POWOK, not even after 2 s; without the firmware's domain POWOK comes
-//   in 3 us. So v3d21probe leaves the firmware's domain alone (--firmware
-//   for the old way) and only does what bcm2835-power does. One step more
-//   than Linux: MEMREP, which bcm2835_power_power_off() leaves set, is
-//   cleared before POWUP (Test 966: from PM_GRAFX 0x1018 no POWOK, from
-//   0x1000, the state at boot, at once).
+//   and V3D reads 0xdeadbeef (the firmware's domain sets PM_IMAGE bit 7,
+//   not GRAFX). So v3d21probe leaves the firmware's domain alone
+//   (--firmware for the old way) and does what bcm2835-power does, with
+//   two steps more than Linux:
+//   - The V3D clock runs from the crystal during POWUP (Pi tests 969-971:
+//     at the firmware's turbo V3D clock, PLLA/2, POWUP never gets POWOK;
+//     the firmware runs turbo for about 60 s after boot and whenever the
+//     ARM clock is at its maximum).
+//   - MEMREP, which bcm2835_power_power_off() leaves set, is cleared
+//     before POWUP (Pi test 966: from PM_GRAFX 0x1018 no POWOK, from
+//     0x1000, the state at boot, at once).
 // - drivers/gpu/drm/vc4/vc4_v3d.c: vc4_v3d_bind() checks V3D_IDENT0
 //   against V3D_EXPECTED_IDENT0, vc4_v3d_init_hw() sets V3D_VPMBASE to 0.
 //   On the BCM2837 power comes from bcm2835-power, not the firmware.
@@ -37,6 +40,7 @@
 //
 // v3d21probe [--clear] [--width W] [--height H] [--colour 0xAARRGGBB]
 //            [--off] [--no-watchdog] [--firmware] [--fw-settle MS] [--hold MS]
+//            [--no-v3d-slow] [--retry] [--power-wait S] [--watch S]
 //   --clear: the render job, a W x H (default 256 x 256) RGBA8888 linear
 //     BO cleared to the colour (default 0xff336699); PASS if every pixel
 //     holds the colour and the render frame count went up by one
@@ -48,12 +52,14 @@
 //   --fw-settle MS: wait after the firmware's domain (default 5)
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
-//   --v3d-slow: the V3D clock from the 19.2 MHz crystal during the GRAFX
-//     power-up, then back to what it was (clk-bcm2835's off/set/on). Pi
-//     test 970: POWOK comes only while the firmware runs V3D at PLLA/3,
-//     never at PLLA/2 (its turbo: the first 60 s after boot and whenever
-//     the ARM clock is at its maximum); start.elf sets a slow clock before
-//     its own power-up (rof)
+//   --no-v3d-slow: power up GRAFX at whatever V3D clock the firmware runs
+//     (diagnosis only). By default the V3D clock runs from the 19.2 MHz
+//     crystal during the GRAFX power-up and goes back to what it was after
+//     it (clk-bcm2835's off/set/on). Pi test 970: POWOK comes only while
+//     the firmware runs V3D at PLLA/3, never at PLLA/2 (its turbo: the
+//     first 60 s after boot and whenever the ARM clock is at its maximum);
+//     start.elf too sets a slow clock before its own power-up. Pi test
+//     971: with the crystal clock POWOK comes in 1-2 us, also in turbo.
 //   --watch S: no V3D access, only a log for up to S seconds: once a second
 //     a 10 ms POWUP test (switched off again at once), with the uptime,
 //     PM_GRAFX/IMAGE/RSTC, the clock manager's VPU/H264/ISP/V3D clocks
@@ -61,13 +67,9 @@
 //     the registers and the firmware state are logged only when they
 //     change. Stops 10 s after the first POWOK. Pi test 969: no POWOK before
 //     about 60 s of uptime; this shows what changes at that moment.
-//   --no-retry: no second power-up after a failed one. By default a failed
-//     power-up is tried again once a second for up to --power-wait S
-//     (default 120) seconds, the watchdog fed in between. Pi test 969: on
-//     the 3B+ under the Broadcom firmware, no power-up gets POWOK before
-//     about 60 s after a cold boot (seen: fail at 51-59 s, pass at 59-63 s
-//     and later), whatever the firmware was asked; after that POWOK comes
-//     in 3 us.
+//   --retry: try a power-up without POWOK again once a second for up to
+//     --power-wait S (default 120) seconds, the watchdog fed in between
+//     (diagnosis of Pi test 969; not needed with the crystal clock)
 //
 // The first V3D accesses can hang the bus (a block without power or clock),
 // so v3d21probe arms the PM watchdog (Linux's bcm2835_wdt) for
@@ -354,10 +356,10 @@ fn main() {
     let use_firmware = flag("--firmware");
     let fw_settle = number("--fw-settle", 5);
     let hold = number("--hold", 0);
-    let retry = !flag("--no-retry");
+    let retry = flag("--retry");
     let power_wait = number("--power-wait", 120);
     let watch_secs = number("--watch", 0);
-    let v3d_slow = flag("--v3d-slow");
+    let v3d_slow = !flag("--no-v3d-slow");
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
