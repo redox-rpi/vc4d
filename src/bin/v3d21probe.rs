@@ -692,12 +692,36 @@ fn watch(pm: &Regs, secs: u32) {
     let start = Instant::now();
     let mut last = String::new();
     let mut first_ok: Option<Instant> = None;
+    // The whole clock manager block (0x000-0x1fc): every register that
+    // changes is logged with its offset (rof: start.elf sets a clock before
+    // its own GRAFX power-up).
+    let cm_block = |cm: &Regs| -> Vec<u32> { (0..0x200).step_by(4).map(|off| cm.read(off)).collect() };
+    let mut cm_last = cm_block(&cm);
+    let cm_text: Vec<String> = cm_last
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0)
+        .map(|(i, v)| format!("{:#05x}={v:#x}", i * 4))
+        .collect();
+    say(&format!("watch: CM block at start (non-zero): {}", cm_text.join(" ")));
     say(&format!("watch: up to {secs} s, uptime {}", uptime()));
     while start.elapsed() < Duration::from_secs(secs.into()) {
         let state = watch_state(pm, &cm);
         if state != last {
             say(&format!("watch: uptime {} state {state}", uptime()));
             last = state;
+        }
+        let cm_now = cm_block(&cm);
+        let changed: Vec<String> = cm_now
+            .iter()
+            .zip(&cm_last)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, (a, b))| format!("{:#05x} {b:#x}->{a:#x}", i * 4))
+            .collect();
+        if !changed.is_empty() {
+            say(&format!("watch: uptime {} CM changed: {}", uptime(), changed.join(", ")));
+            cm_last = cm_now;
         }
         let g = pm_read(pm, PM_GRAFX);
         let result = if g & PM_POWUP != 0 {
