@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // v3d21probe: step 1 of 3D on the Pi 3 family (BCM2837, VideoCore IV 3D,
-// V3D 2.1), redox-rpi#664. Root only, no validation: it powers V3D through
-// the firmware, reads V3D_IDENT0..2 and, with --clear, runs one render job
+// V3D 2.1), redox-rpi#664. Root only, no validation: it powers V3D as
+// mainline Linux does, reads V3D_IDENT0..2 and, with --clear, runs one render job
 // that clears a buffer object to a known colour, then reads the BO back.
 // The daemon with validated jobs (Linux vc4_validate.c, vc4_render_cl.c)
 // comes later; the design is on redox-rpi#664.
@@ -15,12 +15,17 @@
 //   bcm2835_asb_power_on() (V3D reset released, then the async bridges
 //   opened, master first). Pi test 960: the firmware's V3D domain reads
 //   "on" after SET_DOMAIN_STATE, but PM_GRAFX stays 0x1000 (PM_ENAB only)
-//   and V3D reads 0xdeadbeef; so v3d21probe asks the firmware first and,
-//   when V3D_IDENT0 is still wrong, does what bcm2835-power does.
+//   and V3D reads 0xdeadbeef. Pi test 966: after the firmware's V3D domain
+//   is switched on (it sets PM_IMAGE bit 7, not GRAFX), POWUP never gets
+//   POWOK, not even after 2 s; without the firmware's domain POWOK comes
+//   in 3 us. So v3d21probe leaves the firmware's domain alone (--firmware
+//   for the old way) and only does what bcm2835-power does. One step more
+//   than Linux: MEMREP, which bcm2835_power_power_off() leaves set, is
+//   cleared before POWUP (Test 966: from PM_GRAFX 0x1018 no POWOK, from
+//   0x1000, the state at boot, at once).
 // - drivers/gpu/drm/vc4/vc4_v3d.c: vc4_v3d_bind() checks V3D_IDENT0
 //   against V3D_EXPECTED_IDENT0, vc4_v3d_init_hw() sets V3D_VPMBASE to 0.
-//   Power comes from the firmware's V3D domain (raspberrypi-power,
-//   RPI_POWER_DOMAIN_V3D), here /scheme/rpi-firmware/v3d_power.
+//   On the BCM2837 power comes from bcm2835-power, not the firmware.
 // - drivers/gpu/drm/vc4/vc4_gem.c: vc4_flush_caches() (L2CACTL, SLCACTL)
 //   and submit_cl(): CT1CA, then CT1EA, whose write starts the job.
 // - drivers/gpu/drm/vc4/vc4_render_cl.c: vc4_create_rcl() for a job with a
@@ -31,14 +36,15 @@
 // - drivers/gpu/drm/vc4/vc4_packet.h, vc4_regs.h: packets and registers.
 //
 // v3d21probe [--clear] [--width W] [--height H] [--colour 0xAARRGGBB]
-//            [--off] [--no-watchdog] [--no-firmware] [--fw-settle MS] [--hold MS]
+//            [--off] [--no-watchdog] [--firmware] [--fw-settle MS] [--hold MS]
 //   --clear: the render job, a W x H (default 256 x 256) RGBA8888 linear
 //     BO cleared to the colour (default 0xff336699); PASS if every pixel
 //     holds the colour and the render frame count went up by one
-//   --off: V3D power off afterwards (GRAFX, then the firmware's domain),
-//     whoever switched it on
+//   --off: V3D power off afterwards (GRAFX, and the firmware's domain if
+//     it is on), whoever switched it on
 //   --no-watchdog: do not arm the SoC watchdog around the V3D accesses
-//   --no-firmware: do not ask the firmware for its V3D domain, only GRAFX
+//   --firmware: ask the firmware for its V3D domain first (the way that
+//     blocks POWOK on the BCM2837, for diagnosis only)
 //   --fw-settle MS: wait after the firmware's domain (default 5)
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
@@ -322,10 +328,9 @@ fn main() {
     let width = number("--width", 256);
     let height = number("--height", 256);
     let colour = number("--colour", 0xff33_6699);
-    // Diagnostics for Pi test 965 (no POWOK on the first call after boot,
-    // POWOK in 3 us on the next call): skip the firmware's domain, wait
-    // longer after it, or hold POWUP after a failed ramp.
-    let no_firmware = flag("--no-firmware");
+    // Diagnostics for Pi tests 965 and 966: the firmware's domain, the wait
+    // after it, a POWUP hold after a failed ramp.
+    let use_firmware = flag("--firmware");
     let fw_settle = number("--fw-settle", 5);
     let hold = number("--hold", 0);
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
@@ -345,12 +350,10 @@ fn main() {
     let pm = Regs::map(PM_PHYS, 0x1000, "pm");
     pm_dump(&pm, "at start");
     let before = read_v3d_power();
-    say(&format!("v3d_power: {before}"));
+    say(&format!("firmware's V3D domain (v3d_power): {before}"));
     let mut powered = false;
     match before.as_str() {
-        "on" => {}
-        "off" if no_firmware => say("--no-firmware: not asking the firmware for V3D power"),
-        "off" => {
+        "off" if use_firmware => {
             say(&format!("asking the firmware for V3D power ({V3D_POWER} = on), then {fw_settle} ms"));
             if let Err(err) = fs::write(V3D_POWER, "on") {
                 fail(&format!("{V3D_POWER}: {err}"));
@@ -360,7 +363,8 @@ fn main() {
             say(&format!("v3d_power now: {}", read_v3d_power()));
             pm_dump(&pm, "after the firmware");
         }
-        _ => fail(&format!("{V3D_POWER}: {before} (rpi-firmwared without v3d_power for the BCM2837?)")),
+        _ if use_firmware && before != "on" => fail(&format!("--firmware: {V3D_POWER}: {before}")),
+        _ => {}
     }
 
     let v3d = Regs::map(V3D_PHYS, 0x1000, "v3d");
@@ -375,7 +379,7 @@ fn main() {
     let asb = Regs::map(ASB_PHYS, 0x1000, "asb");
     let mut grafx_done = false;
     if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
-        say(&format!("V3D_IDENT0 {:#010x} after the firmware's domain: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
+        say(&format!("V3D_IDENT0 {:#010x}: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
         match grafx_power_on(&pm, &asb, hold) {
             Ok(()) => grafx_done = true,
             Err(why) => {
@@ -487,6 +491,10 @@ fn grafx_power_on(pm: &Regs, asb: &Regs, hold: u32) -> Result<(), String> {
     ));
     // "If it was already powered on by the fw, leave it that way."
     if g & PM_POWUP == 0 {
+        if g & PM_MEMREP != 0 {
+            pm_write(pm, PM_GRAFX, g & !PM_MEMREP);
+            say(&format!("MEMREP left from a power off: cleared, PM_GRAFX {:#x}", pm_read(pm, PM_GRAFX)));
+        }
         // Pi test 964: on the first try after boot, no inrush step gave
         // POWOK within 1 ms; the next call got it at once. So each step
         // waits 10 ms, and the ramp runs a second time after the switches
@@ -559,6 +567,9 @@ fn grafx_power_off(pm: &Regs, asb: &Regs) {
     pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_ISFUNC);
     pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_ISPOW);
     pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
+    // Not in bcm2835_power_power_off(): back to the state at boot, from
+    // which POWUP works (Pi test 966).
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_MEMREP);
     say(&format!("GRAFX off again: bridges closed, reset asserted, PM_GRAFX {:#x}", pm_read(pm, PM_GRAFX)));
 }
 
