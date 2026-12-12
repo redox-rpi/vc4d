@@ -78,6 +78,9 @@ pub struct Vc4Adapter {
     /// Two scanout buffers for the primary plane (VC4D_FLIP, on unless
     /// `off`); None: the client's buffer is scanned out directly.
     pub flip: Option<Flip>,
+    /// Clients render into the display buffers with the GPU
+    /// (VC4D_FLIP=gpu): flip off and no shadow buffers.
+    pub gpu_direct: bool,
     /// An HVS in memory (VC4D_FAKE): no frames to wait for.
     pub fake: bool,
 }
@@ -469,8 +472,9 @@ impl GraphicsAdapter for Vc4Adapter {
     fn dumb_buffer_config(&self) -> Option<DumbBufferConfig> {
         Some(DumbBufferConfig {
             preferred_depth: 24,
-            // With flip the clients' buffers are normal memory.
-            prefer_shadow: self.flip.is_none(),
+            // With flip the clients' buffers are normal memory. For GPU
+            // rendering the client draws into the shown buffer itself.
+            prefer_shadow: self.flip.is_none() && !self.gpu_direct,
         })
     }
 

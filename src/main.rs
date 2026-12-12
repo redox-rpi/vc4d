@@ -37,7 +37,12 @@
 // 1280x720 and back (mode720.rs, redox-rpi#671 step 4).
 // VC4D_FLIP=off scans the client's buffer
 // out directly, as before (adapter.rs, Flip): without it the primary
-// plane is double buffered.
+// plane is double buffered. VC4D_FLIP=gpu (or /etc/vc4d-gpu-direct) is for
+// clients that render into the display buffers with the GPU (Orbital with
+// GL, redox-rpi#1113): flip off, so every dumb buffer is contiguous and
+// scanned out directly, and no shadow buffers, so the GPU draws into the
+// buffer that is shown. Without it the copy path stays, as for boards or
+// images without a GPU driver.
 
 use std::env;
 use std::thread;
@@ -278,9 +283,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         );
     }
 
-    let flip_off = env::var("VC4D_FLIP").is_ok_and(|v| v == "off")
+    let gpu_direct = env::var("VC4D_FLIP").is_ok_and(|v| v == "gpu")
+        || std::path::Path::new("/etc/vc4d-gpu-direct").exists();
+    let flip_off = gpu_direct
+        || env::var("VC4D_FLIP").is_ok_and(|v| v == "off")
         || std::path::Path::new("/etc/vc4d-flip-off").exists();
-    let flip = if flip_off {
+    let flip = if gpu_direct {
+        println!("vc4d: flip: off for GPU rendering (VC4D_FLIP=gpu or /etc/vc4d-gpu-direct), clients' buffers scanned out directly, no shadow buffers");
+        None
+    } else if flip_off {
         println!("vc4d: flip: off (VC4D_FLIP=off or /etc/vc4d-flip-off), clients' buffers scanned out directly");
         None
     } else {
@@ -308,6 +319,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         lists: 0,
         shown: shown.clone(),
         flip,
+        gpu_direct,
         fake: fake.is_some(),
     };
     let mut scheme = GraphicsScheme::new(adapter, "display.vc4".to_owned(), false);
