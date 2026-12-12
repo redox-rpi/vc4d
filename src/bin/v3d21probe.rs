@@ -21,11 +21,25 @@
 //   TILE_COORDINATES and STORE_MS_TILE_BUFFER (_AND_EOF on the last).
 // - drivers/gpu/drm/vc4/vc4_packet.h, vc4_regs.h: packets and registers.
 //
-// v3d21probe [--clear] [--width W] [--height H] [--colour 0xAARRGGBB]
-//            [--off] [--no-watchdog]
+// Step 2 (--triangle): one flat-shaded triangle through a bin job and a
+// render job, with the checks the daemon will run on client jobs
+// (v3d21/cl.rs: a vc4_validate.c subset for the bin control list and the
+// shader records, the render control list built by the daemon;
+// v3d21/qpu.rs: a vc4_validate_shaders.c subset and the fixed fragment
+// shader). The client's part is built here too; the probe then plays the
+// daemon: it checks the job, fills in the addresses and submits it.
+//
+// v3d21probe [--clear | --triangle] [--width W] [--height H]
+//            [--colour 0xAABBGGRR] [--off] [--no-watchdog]
 //   --clear: the render job, a W x H (default 256 x 256) RGBA8888 linear
 //     BO cleared to the colour (default 0xff336699); PASS if every pixel
 //     holds the colour and the render frame count went up by one
+//   --triangle: bin job + render job: the BO cleared to the colour, one
+//     triangle (corners (W/2, H/8), (W/8, 7H/8), (7W/8, 7H/8)) in
+//     0xff00ff00 (or 0xffff00ff if the colour is green); PASS if its pixel
+//     count is within 2 % of the area, its centre has the triangle colour,
+//     the top corners the clear colour, and the checker rejected its bad
+//     cases
 //   --off: V3D power off again afterwards, if v3d21probe switched it on
 //   --no-watchdog: do not arm the SoC watchdog around the V3D accesses
 //
@@ -41,6 +55,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::dma::Dma;
+
+#[path = "v3d21/cl.rs"]
+mod cl;
+#[path = "v3d21/qpu.rs"]
+mod qpu;
 
 // BCM2837 (bcm2837.dtsi, /soc ranges 0x7e000000 -> 0x3f000000):
 // v3d@7ec00000 and the power manager watchdog@7e100000.
@@ -69,7 +88,14 @@ const V3D_L2CACTL: usize = 0x020;
 const V3D_L2CACTL_L2CCLR: u32 = 1 << 2;
 const V3D_SLCACTL: usize = 0x024;
 const V3D_INTCTL: usize = 0x030;
+const V3D_CT0CS: usize = 0x100;
 const V3D_CT1CS: usize = 0x104;
+const V3D_CT0EA: usize = 0x108;
+const V3D_CT0CA: usize = 0x110;
+const V3D_PCS: usize = 0x130;
+const V3D_BFC: usize = 0x134;
+const V3D_BPCA: usize = 0x300;
+const V3D_BPCS: usize = 0x304;
 const V3D_CT1EA: usize = 0x10c;
 const V3D_CT1CA: usize = 0x114;
 const V3D_CTRUN: u32 = 1 << 5;
@@ -79,19 +105,6 @@ const V3D_VPMBASE: usize = 0x504;
 const V3D_ERRSTAT: usize = 0xf20;
 // vc4_v3d.c: "V3D" and version 2.
 const V3D_EXPECTED_IDENT0: u32 = (2 << 24) | ((b'D' as u32) << 16) | ((b'3' as u32) << 8) | b'V' as u32;
-
-// vc4_packet.h
-const PACKET_STORE_MS_TILE_BUFFER: u8 = 24;
-const PACKET_STORE_MS_TILE_BUFFER_AND_EOF: u8 = 25;
-const PACKET_STORE_TILE_BUFFER_GENERAL: u8 = 28;
-const PACKET_TILE_RENDERING_MODE_CONFIG: u8 = 113;
-const PACKET_CLEAR_COLORS: u8 = 114;
-const PACKET_TILE_COORDINATES: u8 = 115;
-const LOADSTORE_TILE_BUFFER_NONE: u16 = 0;
-const RENDER_CONFIG_FORMAT_RGBA8888: u16 = 1 << 2;
-const RENDER_CONFIG_MEMORY_FORMAT_LINEAR: u16 = 0 << 6;
-// 32-bit colour without multisampling: 64 x 64 pixel tiles.
-const TILE: u32 = 64;
 
 const V3D_POWER: &str = "/scheme/rpi-firmware/v3d_power";
 
@@ -125,59 +138,6 @@ impl Regs {
     }
 }
 
-/// A render control list, built as vc4_render_cl.c's rcl_u8/u16/u32.
-struct Cl(Vec<u8>);
-
-impl Cl {
-    fn u8(&mut self, v: u8) {
-        self.0.push(v);
-    }
-    fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-/// The render control list of a clear to `colour` of a linear RGBA8888
-/// surface at bus address `fb`, as vc4_create_rcl() builds it for a job
-/// with a clear, a colour write and no bin job.
-fn clear_rcl(fb: u32, width: u32, height: u32, colour: u32) -> Vec<u8> {
-    let mut cl = Cl(Vec::new());
-    cl.u8(PACKET_CLEAR_COLORS);
-    cl.u32(colour);
-    cl.u32(colour);
-    cl.u32(0); // clear Z
-    cl.u8(0); // clear stencil
-    cl.u8(PACKET_TILE_RENDERING_MODE_CONFIG);
-    cl.u32(fb);
-    cl.u16(width as u16);
-    cl.u16(height as u16);
-    cl.u16(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_LINEAR);
-    // "The tile buffer gets cleared when the previous tile is stored. If
-    // the clear values changed between frames, then the tile buffer has
-    // stale clear values in it, so we have to do a store in None mode (no
-    // writes) so that we trigger the tile buffer clear." (vc4_render_cl.c)
-    cl.u8(PACKET_TILE_COORDINATES);
-    cl.u8(0);
-    cl.u8(0);
-    cl.u8(PACKET_STORE_TILE_BUFFER_GENERAL);
-    cl.u16(LOADSTORE_TILE_BUFFER_NONE);
-    cl.u32(0);
-    let (cols, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
-    for y in 0..rows {
-        for x in 0..cols {
-            let last = y == rows - 1 && x == cols - 1;
-            cl.u8(PACKET_TILE_COORDINATES);
-            cl.u8(x as u8);
-            cl.u8(y as u8);
-            cl.u8(if last { PACKET_STORE_MS_TILE_BUFFER_AND_EOF } else { PACKET_STORE_MS_TILE_BUFFER });
-        }
-    }
-    cl.0
-}
-
 /// The --clear job: one render job without a bin job. True on PASS.
 fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     const POISON: u32 = 0xdead_beef;
@@ -191,7 +151,7 @@ fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     };
     fb.iter_mut().for_each(|p| *p = POISON);
     let fb_bus = RAM_BUS | fb.physical() as u32;
-    let rcl = clear_rcl(fb_bus, width, height, colour);
+    let rcl = cl::render_list(fb_bus, width, height, colour, None);
     let mut cl = match Dma::<[u8]>::zeroed_slice(rcl.len()) {
         Ok(dma) => unsafe { dma.assume_init() },
         Err(err) => {
@@ -206,8 +166,8 @@ fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
          render control list {} bytes at bus {cl_bus:#x}, {}x{} tiles, colour {colour:#010x}",
         fb.physical(),
         rcl.len(),
-        width.div_ceil(TILE),
-        height.div_ceil(TILE),
+        width.div_ceil(cl::TILE),
+        height.div_ceil(cl::TILE),
     ));
 
     // vc4_flush_caches(): L2 cache clear, then the slice caches (ICC, UCC,
@@ -267,6 +227,250 @@ fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     ok
 }
 
+/// A BO in contiguous memory, with its bus address.
+fn bo(len: usize, what: &str) -> Option<Dma<[u8]>> {
+    match Dma::<[u8]>::zeroed_slice(len.max(4)) {
+        Ok(dma) => Some(unsafe { dma.assume_init() }),
+        Err(err) => {
+            say(&format!("FAIL: no contiguous memory for {what} ({len} bytes): {err}"));
+            None
+        }
+    }
+}
+
+fn bus(dma: &Dma<[u8]>) -> u32 {
+    RAM_BUS | dma.physical() as u32
+}
+
+/// Jobs the checker must reject (the host tests in v3d21/cl.rs and qpu.rs
+/// have more); run on the Pi too, so its log shows them. True if all were
+/// rejected.
+fn checker_self_test(width: u32, height: u32) -> bool {
+    let shader = qpu::bytes(&qpu::FLAT_COLOUR);
+    let info = qpu::validate(&shader).ok();
+    let indices = [0u8, 1, 2, 0];
+    let vertices = [0u8; 36];
+    let bos = [
+        cl::Bo { bus: 0xc000_0000, size: shader.len() as u32, data: &shader, shader: info },
+        cl::Bo { bus: 0xc000_1000, size: 4, data: &indices, shader: None },
+        cl::Bo { bus: 0xc000_2000, size: 36, data: &vertices, shader: None },
+    ];
+    let rec = |uniforms: usize, shader_bo: u32| cl::NvShaderRec {
+        flags: 1,
+        stride: 12,
+        varyings: 0,
+        shader_bo,
+        vertex_bo: 2,
+        vertex_offset: 0,
+        uniforms: vec![0; uniforms],
+    };
+    let layout = cl::Layout { tile_state: 0, tile_alloc: 0, tile_alloc_size: 0, recs: 0, uniforms: 0 };
+    let good = cl::triangle_bcl(width, height, 1, 2);
+    let mut branch = good.clone();
+    branch.insert(branch.len() - 1, cl::BRANCH);
+    branch.splice(branch.len() - 1..branch.len() - 1, [0u8; 4]);
+    let cases: [(&str, Vec<u8>, Vec<cl::NvShaderRec>); 5] = [
+        ("a branch in the bin list", branch, vec![rec(1, 0)]),
+        ("a maximum index past the vertex BO", cl::triangle_bcl(width, height, 1, 3), vec![rec(1, 0)]),
+        ("a shader record whose shader BO was not checked", good.clone(), vec![rec(1, 2)]),
+        ("a shader record with too few uniforms", good.clone(), vec![rec(0, 0)]),
+        ("no flush at the end", good[..good.len() - 1].to_vec(), vec![rec(1, 0)]),
+    ];
+    let mut ok = true;
+    for (what, bcl, recs) in &cases {
+        match cl::validate(&cl::BinJob { bcl, recs, bos: &bos, width, height }, &layout) {
+            Err(why) => say(&format!("checker: rejected {what}: {why}")),
+            Ok(_) => {
+                say(&format!("checker: FAIL: accepted {what}"));
+                ok = false;
+            }
+        }
+    }
+    // A shader that writes the VPM DMA address.
+    let vpm = qpu::bytes(&[qpu::alu(qpu::SIG_NONE, 50, qpu::R_UNIF, qpu::MUX_A), qpu::nop(qpu::SIG_PROG_END), qpu::nop(qpu::SIG_NONE), qpu::nop(qpu::SIG_NONE)]);
+    match qpu::validate(&vpm) {
+        Err(why) => say(&format!("checker: rejected a shader writing VPM_ADDR: {why}")),
+        Ok(_) => {
+            say("checker: FAIL: accepted a shader writing VPM_ADDR");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// The --triangle job: a bin job and a render job. True on PASS.
+fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
+    let checker = checker_self_test(width, height);
+    let tri_colour = if colour == 0xff00_ff00 { 0xffff_00ff } else { 0xff00_ff00 };
+
+    // The client's BOs.
+    let code = qpu::bytes(&qpu::FLAT_COLOUR);
+    let info = match qpu::validate(&code) {
+        Ok(info) => info,
+        Err(why) => {
+            say(&format!("FAIL: the fixed fragment shader did not pass the check: {why}"));
+            return false;
+        }
+    };
+    say(&format!("shader: {} instructions, {} uniform(s), passed the check", info.instructions, info.uniforms));
+    let corners = [(width / 2, height / 8), (width / 8, height * 7 / 8), (width * 7 / 8, height * 7 / 8)];
+    let mut vdata = cl::Cl::default();
+    for (x, y) in corners {
+        // X, Y in 12.4 fixed point, Z, 1/W; no varyings.
+        vdata.u16((x << 4) as u16).u16((y << 4) as u16).f32(1.0).f32(1.0);
+    }
+    let (Some(mut shader), Some(mut indices), Some(mut vertices), Some(fb)) = (
+        bo(code.len(), "the shader BO"),
+        bo(4, "the index BO"),
+        bo(vdata.0.len(), "the vertex BO"),
+        bo((width * height * 4) as usize, "the colour BO"),
+    ) else {
+        return false;
+    };
+    shader[..code.len()].copy_from_slice(&code);
+    indices[..3].copy_from_slice(&[0, 1, 2]);
+    vertices[..vdata.0.len()].copy_from_slice(&vdata.0);
+    let mut fb = fb;
+    for p in fb.chunks_exact_mut(4) {
+        p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    }
+    let bcl_in = cl::triangle_bcl(width, height, 1, 2);
+    let recs_in = [cl::NvShaderRec { flags: 1, stride: 12, varyings: 0, shader_bo: 0, vertex_bo: 2, vertex_offset: 0, uniforms: vec![tri_colour] }];
+
+    // The daemon's side: its memory, the check, the copies.
+    let bos = [
+        cl::Bo { bus: bus(&shader), size: code.len() as u32, data: &shader[..code.len()], shader: Some(info) },
+        cl::Bo { bus: bus(&indices), size: 3, data: &indices[..3], shader: None },
+        cl::Bo { bus: bus(&vertices), size: vdata.0.len() as u32, data: &vertices[..vdata.0.len()], shader: None },
+    ];
+    let job = cl::BinJob { bcl: &bcl_in, recs: &recs_in, bos: &bos, width, height };
+    // The binner's further blocks come from the tile allocation memory
+    // too; 256 KiB is far more than one triangle needs.
+    let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, 256 * 1024);
+    let (Some(tile_state), Some(tile_alloc), Some(mut recs), Some(mut unifs)) = (
+        bo(state_len as usize, "the tile state"),
+        bo(alloc_len as usize, "the tile allocation"),
+        bo(recs_len as usize, "the shader records"),
+        bo(unif_len as usize, "the uniforms"),
+    ) else {
+        return false;
+    };
+    let layout = cl::Layout {
+        tile_state: bus(&tile_state),
+        tile_alloc: bus(&tile_alloc),
+        tile_alloc_size: alloc_len,
+        recs: bus(&recs),
+        uniforms: bus(&unifs),
+    };
+    let v = match cl::validate(&job, &layout) {
+        Ok(v) => v,
+        Err(why) => {
+            say(&format!("FAIL: the triangle job did not pass the check: {why}"));
+            return false;
+        }
+    };
+    recs[..v.recs.len()].copy_from_slice(&v.recs);
+    for (i, u) in v.uniforms.iter().enumerate() {
+        unifs[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
+    }
+    let rcl = cl::render_list(bus(&fb), width, height, colour, Some(layout.tile_alloc));
+    let (Some(mut bcl), Some(mut rcl_bo)) = (bo(v.bcl.len(), "the bin list"), bo(rcl.len(), "the render list")) else {
+        return false;
+    };
+    bcl[..v.bcl.len()].copy_from_slice(&v.bcl);
+    rcl_bo[..rcl.len()].copy_from_slice(&rcl);
+    say(&format!(
+        "triangle: checked: bin list {} -> {} bytes, {} primitive(s), {}x{} tiles; tile state {state_len} bytes at {:#x}, \
+         tile allocation {alloc_len} bytes at {:#x}, render list {} bytes; colour BO at {:#x}, clear {colour:#010x}, triangle {tri_colour:#010x}",
+        bcl_in.len(),
+        v.bcl.len(),
+        v.primitives,
+        v.tiles_x,
+        v.tiles_y,
+        layout.tile_state,
+        layout.tile_alloc,
+        rcl.len(),
+        bus(&fb),
+    ));
+
+    // vc4_flush_caches(), then the bin job on thread 0 and, once its flush
+    // counted, the render job on thread 1 (vc4_submit_next_bin_job(),
+    // vc4_submit_next_render_job(); here polled instead of the FLDONE and
+    // FRDONE interrupts).
+    v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
+    v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
+    let (bfc, rfc) = (v3d.read(V3D_BFC) & 0xff, v3d.read(V3D_RFC) & 0xff);
+    let state = |when: &str| {
+        say(&format!(
+            "{when}: CT0CS {:#x} CT0CA {:#x} CT1CS {:#x} CT1CA {:#x} PCS {:#x} BFC {} RFC {} BPCA {:#x} BPCS {:#x} INTCTL {:#x} ERRSTAT {:#x}",
+            v3d.read(V3D_CT0CS),
+            v3d.read(V3D_CT0CA),
+            v3d.read(V3D_CT1CS),
+            v3d.read(V3D_CT1CA),
+            v3d.read(V3D_PCS),
+            v3d.read(V3D_BFC) & 0xff,
+            v3d.read(V3D_RFC) & 0xff,
+            v3d.read(V3D_BPCA),
+            v3d.read(V3D_BPCS),
+            v3d.read(V3D_INTCTL),
+            v3d.read(V3D_ERRSTAT),
+        ))
+    };
+    state("before");
+    let wait = |reg: usize, from: u32| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            if v3d.read(reg) & 0xff != from {
+                return Some(start.elapsed());
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        None
+    };
+    v3d.write(V3D_CT0CA, bus(&bcl));
+    v3d.write(V3D_CT0EA, bus(&bcl) + v.bcl.len() as u32);
+    let Some(bin_time) = wait(V3D_BFC, bfc) else {
+        state("bin timeout");
+        say("FAIL: the bin job did not flush within 500 ms (BFC did not change)");
+        return false;
+    };
+    state("after bin");
+    v3d.write(V3D_CT1CA, bus(&rcl_bo));
+    v3d.write(V3D_CT1EA, bus(&rcl_bo) + rcl.len() as u32);
+    let Some(render_time) = wait(V3D_RFC, rfc) else {
+        state("render timeout");
+        say("FAIL: the render job did not end within 500 ms (RFC did not change)");
+        return false;
+    };
+    state("after render");
+
+    let pixel = |x: u32, y: u32| u32::from_le_bytes(fb[((y * width + x) * 4) as usize..][..4].try_into().unwrap());
+    let (mut tri, mut clear, mut other) = (0u64, 0u64, 0u64);
+    for p in fb.chunks_exact(4) {
+        match u32::from_le_bytes(p.try_into().unwrap()) {
+            c if c == tri_colour => tri += 1,
+            c if c == colour => clear += 1,
+            _ => other += 1,
+        }
+    }
+    let area = u64::from(width * 3 / 4) * u64::from(height * 3 / 4) / 2;
+    let centre = pixel(width / 2, height * 5 / 8);
+    let (tl, tr) = (pixel(1, 1), pixel(width - 2, 1));
+    say(&format!(
+        "BO read back: {tri} triangle pixels (area {area}), {clear} clear, {other} other; centre {centre:#010x}, top corners {tl:#010x} {tr:#010x}"
+    ));
+    let close = tri.abs_diff(area) * 50 <= area;
+    let ok = checker && close && other == 0 && centre == tri_colour && tl == colour && tr == colour;
+    say(&format!(
+        "{}: triangle {width}x{height}, bin {} us, render {} us, checker {}",
+        if ok { "PASS" } else { "FAIL" },
+        bin_time.as_micros(),
+        render_time.as_micros(),
+        if checker { "rejected all bad cases" } else { "FAILED" },
+    ));
+    ok
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
@@ -283,6 +487,7 @@ fn main() {
             .unwrap_or(default)
     };
     let run_clear = flag("--clear");
+    let run_triangle = flag("--triangle");
     let off = flag("--off");
     let watchdog = !flag("--no-watchdog");
     let width = number("--width", 256);
@@ -364,6 +569,12 @@ fn main() {
         // vc4_v3d_init_hw()
         v3d.write(V3D_VPMBASE, 0);
         ok = clear_job(&v3d, width, height, colour);
+    }
+    if ok && run_triangle {
+        if !run_clear {
+            v3d.write(V3D_VPMBASE, 0);
+        }
+        ok = triangle_job(&v3d, width, height, colour);
     }
 
     if watchdog {
