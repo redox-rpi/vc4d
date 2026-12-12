@@ -768,9 +768,11 @@ impl V3d21 {
             }
         }
         let cw = s.color_write;
-        if cw.bits != cl::RENDER_CONFIG_FORMAT_RGBA8888 | cl::RENDER_CONFIG_MEMORY_FORMAT_LINEAR || cw.flags != 0 {
-            return Err(bad(format!("colour write bits {:#x}, flags {:#x}: only RGBA8888, linear", cw.bits, cw.flags)));
+        if cw.flags != 0 {
+            return Err(bad(format!("colour write flags {:#x}: none supported", cw.flags)));
         }
+        // RGBA8888 or BGR565; linear, T (Mesa's render targets) or LT.
+        let fb_bytes = cl::render_surface(cw.bits, width, height).map_err(|why| bad(format!("colour write: {why}")))?;
         let states = cl::gl_shader_states(&s.bin_cl);
         if states.len() != s.shader_rec_count as usize {
             return Err(bad(format!("{} shader records, the bin list has {} GL_SHADER_STATE packets", s.shader_rec_count, states.len())));
@@ -789,7 +791,7 @@ impl V3d21 {
         if fb.is_shader() {
             return Err(bad(format!("colour write: BO index {} is a shader BO", cw.hindex)));
         }
-        let fb_end = u64::from(cw.offset) + u64::from(width) * u64::from(height) * 4;
+        let fb_end = u64::from(cw.offset) + fb_bytes;
         if cw.offset % 16 != 0 || fb_end > u64::from(fb.size) {
             return Err(bad(format!("colour write: {width}x{height} from offset {} ends at {fb_end}, BO {} has {} bytes", cw.offset, cw.hindex, fb.size)));
         }
@@ -837,7 +839,7 @@ impl V3d21 {
         for (i, u) in v.uniforms.iter().enumerate() {
             unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
         }
-        let rcl = cl::render_list(fb.bus() + cw.offset, width, height, s.clear_color[0], Some(layout.tile_alloc));
+        let rcl = cl::render_list(fb.bus() + cw.offset, cw.bits, width, height, s.clear_color[0], Some(layout.tile_alloc));
         let (mut bcl_mem, mut rcl_mem) = (mem(v.bcl.len() as u32)?, mem(rcl.len() as u32)?);
         bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
         rcl_mem[..rcl.len()].copy_from_slice(&rcl);
