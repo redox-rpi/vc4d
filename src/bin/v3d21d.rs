@@ -25,9 +25,13 @@
 //   submitting file. The daemon cuts the streams into records (uapi.rs),
 //   checks and copies the bin list and records (cl.rs), with real
 //   addresses only in its own copies, and builds the render control list
-//   itself from the one render target the job names (RGBA8888, linear,
-//   cleared to the clear colour). Every other surface, sync objects,
-//   perfmon and multisampling are refused.
+//   itself from the surfaces the job names, as vc4_render_cl.c: the
+//   colour render target (RGBA8888 or BGR565; linear, T or LT), colour and
+//   Z/S loads and a Z/S store, each checked to lie in its BO, with the
+//   clear values when the job asks for a clear. Shaders may sample
+//   textures; their BOs and parameters are checked as Linux's reloc_tex().
+//   Full-resolution loads, multisampling, sync objects and perfmon are
+//   refused.
 // - A job that does not end within a second resets V3D (the GRAFX power
 //   domain off and on, as Linux's vc4_reset()) and answers EIO.
 //
@@ -743,8 +747,8 @@ impl V3d21 {
             return Err(bad(format!("perfmon {}, in sync {}, out sync {}: not supported", s.perfmonid, s.in_sync, s.out_sync)));
         }
         let order = uapi::SUBMIT_FIXED_RCL_ORDER | uapi::SUBMIT_RCL_ORDER_INCREASING_X | uapi::SUBMIT_RCL_ORDER_INCREASING_Y;
-        if s.flags & !(uapi::SUBMIT_USE_CLEAR_COLOR | order) != 0 || s.flags & uapi::SUBMIT_USE_CLEAR_COLOR == 0 {
-            return Err(bad(format!("flags {:#x}: the render target is always cleared (VC4_SUBMIT_CL_USE_CLEAR_COLOR)", s.flags)));
+        if s.flags & !(uapi::SUBMIT_USE_CLEAR_COLOR | order) != 0 {
+            return Err(bad(format!("flags {:#x}: unknown", s.flags)));
         }
         let (width, height) = (u32::from(s.width), u32::from(s.height));
         if width == 0 || height == 0 || width > 2048 || height > 2048 {
@@ -762,9 +766,9 @@ impl V3d21 {
                 ty - 1
             )));
         }
-        for (surface, name) in [(&s.color_read, "colour read"), (&s.zs_read, "Z/S read"), (&s.zs_write, "Z/S write"), (&s.msaa_color_write, "MSAA colour"), (&s.msaa_zs_write, "MSAA Z/S")] {
+        for (surface, name) in [(&s.msaa_color_write, "MSAA colour"), (&s.msaa_zs_write, "MSAA Z/S")] {
             if surface.hindex != uapi::NO_SURFACE {
-                return Err(bad(format!("{name} surface: not supported, only a colour write")));
+                return Err(bad(format!("{name} surface: not supported")));
             }
         }
         let cw = s.color_write;
@@ -794,6 +798,26 @@ impl V3d21 {
         let fb_end = u64::from(cw.offset) + fb_bytes;
         if cw.offset % 16 != 0 || fb_end > u64::from(fb.size) {
             return Err(bad(format!("colour write: {width}x{height} from offset {} ends at {fb_end}, BO {} has {} bytes", cw.offset, cw.hindex, fb.size)));
+        }
+        // Colour and Z/S loads, the Z/S store: vc4_rcl_surface_setup().
+        let mut loadstore = [None; 3];
+        for (k, (surface, name)) in [(&s.color_read, "colour read"), (&s.zs_read, "Z/S read"), (&s.zs_write, "Z/S write")].into_iter().enumerate() {
+            if surface.hindex == uapi::NO_SURFACE {
+                continue;
+            }
+            if surface.flags != 0 {
+                return Err(bad(format!("{name}: flags {:#x}, full-resolution loads are not supported", surface.flags)));
+            }
+            let bytes = cl::loadstore_surface(surface.bits, width, height).map_err(|why| bad(format!("{name}: {why}")))?;
+            let b = own.get(surface.hindex as usize).ok_or_else(|| bad(format!("{name}: BO index {} of {}", surface.hindex, own.len())))?;
+            if b.is_shader() {
+                return Err(bad(format!("{name}: BO index {} is a shader BO", surface.hindex)));
+            }
+            let end = u64::from(surface.offset) + bytes;
+            if surface.offset % 16 != 0 || end > u64::from(b.size) {
+                return Err(bad(format!("{name}: {width}x{height} from offset {} ends at {end}, BO {} has {} bytes", surface.offset, surface.hindex, b.size)));
+            }
+            loadstore[k] = Some(cl::RenderSurface { addr: b.bus() + surface.offset, bits: surface.bits });
         }
         let shader_of = |i: u32, kind: Kind| -> std::result::Result<ShaderInfo, String> {
             let bo = own.get(i as usize).ok_or(format!("index {i} of {}", own.len()))?;
@@ -838,7 +862,19 @@ impl V3d21 {
         for (i, u) in v.uniforms.iter().enumerate() {
             unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
         }
-        let rcl = cl::render_list(fb.bus() + cw.offset, cw.bits, width, height, s.clear_color[0], Some(layout.tile_alloc));
+        let fixed = s.flags & uapi::SUBMIT_FIXED_RCL_ORDER != 0;
+        let rcl = cl::rcl(&cl::RenderSetup {
+            width,
+            height,
+            color_write: Some(cl::RenderSurface { addr: fb.bus() + cw.offset, bits: cw.bits }),
+            color_read: loadstore[0],
+            zs_read: loadstore[1],
+            zs_write: loadstore[2],
+            clear: (s.flags & uapi::SUBMIT_USE_CLEAR_COLOR != 0).then_some((s.clear_color, s.clear_z, s.clear_s)),
+            tile_alloc: Some(layout.tile_alloc),
+            decreasing_x: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_X == 0,
+            decreasing_y: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_Y == 0,
+        });
         let (mut bcl_mem, mut rcl_mem) = (mem(v.bcl.len() as u32)?, mem(rcl.len() as u32)?);
         bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
         rcl_mem[..rcl.len()].copy_from_slice(&rcl);

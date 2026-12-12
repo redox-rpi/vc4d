@@ -50,6 +50,7 @@ pub const BRANCH_TO_SUB_LIST: u8 = 17;
 pub const STORE_MS_TILE_BUFFER: u8 = 24;
 pub const STORE_MS_TILE_BUFFER_AND_EOF: u8 = 25;
 pub const STORE_TILE_BUFFER_GENERAL: u8 = 28;
+pub const LOAD_TILE_BUFFER_GENERAL: u8 = 29;
 pub const INDEXED_PRIMITIVE_LIST: u8 = 32;
 pub const GL_ARRAY_PRIMITIVE: u8 = 33;
 pub const PRIMITIVE_LIST_FORMAT: u8 = 56;
@@ -74,6 +75,7 @@ pub const TILE_COORDINATES: u8 = 115;
 pub const GEM_HANDLES: u8 = 254;
 
 pub const LOADSTORE_TILE_BUFFER_NONE: u16 = 0;
+pub const RENDER_CONFIG_FORMAT_BGR565_DITHERED: u16 = 0;
 pub const RENDER_CONFIG_FORMAT_RGBA8888: u16 = 1 << 2;
 pub const RENDER_CONFIG_FORMAT_BGR565: u16 = 2 << 2;
 const RENDER_CONFIG_FORMAT_MASK: u16 = 3 << 2;
@@ -623,7 +625,7 @@ pub fn render_surface(bits: u16, width: u32, height: u32) -> Result<u64, String>
     }
     let cpp = match bits & RENDER_CONFIG_FORMAT_MASK {
         RENDER_CONFIG_FORMAT_RGBA8888 => 4,
-        RENDER_CONFIG_FORMAT_BGR565 => 2,
+        RENDER_CONFIG_FORMAT_BGR565 | RENDER_CONFIG_FORMAT_BGR565_DITHERED => 2,
         f => return Err(format!("render format {}: RGBA8888 or BGR565", f >> 2)),
     };
     let tiling = match bits & RENDER_CONFIG_MEMORY_FORMAT_MASK {
@@ -758,36 +760,148 @@ pub fn texture_p0(tex: &Bo, p: [Option<u32>; 4]) -> Result<u32, String> {
     Ok(tex.bus + p0)
 }
 
-/// The render control list for a job: clear to `colour`, then per tile
-/// the binned list (when `tile_alloc` is set: BRANCH_TO_SUB_LIST into the
-/// tile's initial block) and a store of the tile into the linear RGBA8888
-/// surface at `fb`. As vc4_create_rcl().
-pub fn render_list(fb: u32, bits: u16, width: u32, height: u32, colour: u32, tile_alloc: Option<u32>) -> Vec<u8> {
+// Load/store general bits (vc4_packet.h).
+const LOADSTORE_BUFFER_MASK: u16 = 7;
+const LOADSTORE_BUFFER_COLOR: u16 = 1;
+const LOADSTORE_BUFFER_ZS: u16 = 2;
+const LOADSTORE_TILING_MASK: u16 = 3 << 4;
+const LOADSTORE_FORMAT_MASK: u16 = 3 << 8;
+const LOADSTORE_EOF: u32 = 1 << 3;
+const STORE_DISABLE_COLOR_CLEAR: u16 = 1 << 13;
+const STORE_DISABLE_ZS_CLEAR: u16 = 1 << 14;
+const STORE_DISABLE_VG_MASK_CLEAR: u16 = 1 << 15;
+
+/// The bytes a colour or Z/S load or store of `width` x `height` with the
+/// load/store general `bits` covers, as Linux's vc4_rcl_surface_setup():
+/// the colour buffer as RGBA8888 or BGR565 (dithered or not), or Z/S at 4
+/// bytes; linear, T or LT. Err for anything else.
+pub fn loadstore_surface(bits: u16, width: u32, height: u32) -> Result<u64, String> {
+    if bits & !(LOADSTORE_TILING_MASK | LOADSTORE_BUFFER_MASK | LOADSTORE_FORMAT_MASK) != 0 {
+        return Err(format!("load/store bits {bits:#x}: only buffer, format and tiling"));
+    }
+    let tiling = match (bits & LOADSTORE_TILING_MASK) >> 4 {
+        0 => Tiling::Linear,
+        1 => Tiling::T,
+        2 => Tiling::Lt,
+        t => return Err(format!("tiling {t}: linear, T or LT")),
+    };
+    let format = (bits & LOADSTORE_FORMAT_MASK) >> 8;
+    let cpp = match (bits & LOADSTORE_BUFFER_MASK, format) {
+        (LOADSTORE_BUFFER_ZS, 0) => 4,
+        (LOADSTORE_BUFFER_ZS, f) => return Err(format!("Z/S with colour format {f}")),
+        (LOADSTORE_BUFFER_COLOR, 0) => 4,
+        (LOADSTORE_BUFFER_COLOR, 1 | 2) => 2,
+        (LOADSTORE_BUFFER_COLOR, f) => return Err(format!("colour format {f}")),
+        (b, _) => return Err(format!("buffer {b}: colour or Z/S")),
+    };
+    Ok(surface_bytes(tiling, width, height, cpp))
+}
+
+/// A checked surface of the render list: its bus address and bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderSurface {
+    pub addr: u32,
+    pub bits: u16,
+}
+
+/// What the render control list does, as vc4_rcl_setup: all surfaces
+/// checked by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderSetup {
+    pub width: u32,
+    pub height: u32,
+    /// Render config bits in `color_write.bits`.
+    pub color_write: Option<RenderSurface>,
+    pub color_read: Option<RenderSurface>,
+    pub zs_read: Option<RenderSurface>,
+    pub zs_write: Option<RenderSurface>,
+    /// Clear colours, Z and stencil (VC4_SUBMIT_CL_USE_CLEAR_COLOR).
+    pub clear: Option<([u32; 2], u32, u8)>,
+    /// The binned lists: BRANCH_TO_SUB_LIST into each tile's block.
+    pub tile_alloc: Option<u32>,
+    /// Tiles from the right or the bottom (VC4_SUBMIT_CL_FIXED_RCL_ORDER
+    /// without INCREASING_X or _Y).
+    pub decreasing_x: bool,
+    pub decreasing_y: bool,
+}
+
+/// The render control list, as Linux's vc4_create_rcl_bo() and
+/// emit_tile() without MSAA and full-resolution loads and stores.
+pub fn rcl(r: &RenderSetup) -> Vec<u8> {
     let mut cl = Cl::default();
-    cl.u8(CLEAR_COLORS).u32(colour).u32(colour).u32(0).u8(0);
+    if let Some((colour, z, stencil)) = r.clear {
+        cl.u8(CLEAR_COLORS).u32(colour[0]).u32(colour[1]).u32(z).u8(stencil);
+        // "The tile buffer gets cleared when the previous tile is stored. If
+        // the clear values changed between frames, then the tile buffer has
+        // stale clear values in it, so we have to do a store in None mode
+        // (no writes) so that we trigger the tile buffer clear."
+        cl.u8(TILE_COORDINATES).u8(0).u8(0);
+        cl.u8(STORE_TILE_BUFFER_GENERAL).u16(LOADSTORE_TILE_BUFFER_NONE).u32(0);
+    }
     cl.u8(TILE_RENDERING_MODE_CONFIG)
-        .u32(fb)
-        .u16(width as u16)
-        .u16(height as u16)
-        .u16(bits);
-    // "The tile buffer gets cleared when the previous tile is stored. If
-    // the clear values changed between frames, then the tile buffer has
-    // stale clear values in it, so we have to do a store in None mode (no
-    // writes) so that we trigger the tile buffer clear." (vc4_render_cl.c)
-    cl.u8(TILE_COORDINATES).u8(0).u8(0);
-    cl.u8(STORE_TILE_BUFFER_GENERAL).u16(LOADSTORE_TILE_BUFFER_NONE).u32(0);
-    let (cols, rows) = tiles(width, height);
-    for y in 0..rows {
-        for x in 0..cols {
-            let last = y == rows - 1 && x == cols - 1;
-            cl.u8(TILE_COORDINATES).u8(x as u8).u8(y as u8);
-            if let Some(alloc) = tile_alloc {
+        .u32(r.color_write.map_or(0, |c| c.addr))
+        .u16(r.width as u16)
+        .u16(r.height as u16)
+        .u16(r.color_write.map_or(0, |c| c.bits));
+    let (cols, rows) = tiles(r.width, r.height);
+    for yi in 0..rows {
+        let y = if r.decreasing_y { rows - 1 - yi } else { yi };
+        for xi in 0..cols {
+            let x = if r.decreasing_x { cols - 1 - xi } else { xi };
+            let last = yi == rows - 1 && xi == cols - 1;
+            let coords = |cl: &mut Cl| {
+                cl.u8(TILE_COORDINATES).u8(x as u8).u8(y as u8);
+            };
+            // A load happens at the next tile coordinates; one at a time.
+            if let Some(c) = r.color_read {
+                cl.u8(LOAD_TILE_BUFFER_GENERAL).u16(c.bits).u32(c.addr);
+            }
+            if let Some(z) = r.zs_read {
+                if r.color_read.is_some() {
+                    coords(&mut cl);
+                    cl.u8(STORE_TILE_BUFFER_GENERAL)
+                        .u16(LOADSTORE_TILE_BUFFER_NONE | STORE_DISABLE_COLOR_CLEAR | STORE_DISABLE_ZS_CLEAR | STORE_DISABLE_VG_MASK_CLEAR)
+                        .u32(0);
+                }
+                cl.u8(LOAD_TILE_BUFFER_GENERAL).u16(z.bits).u32(z.addr);
+            }
+            coords(&mut cl);
+            if let Some(alloc) = r.tile_alloc {
                 cl.u8(BRANCH_TO_SUB_LIST).u32(alloc + (y * cols + x) * TILE_ALLOC_INIT_BYTES);
             }
-            cl.u8(if last { STORE_MS_TILE_BUFFER_AND_EOF } else { STORE_MS_TILE_BUFFER });
+            if let Some(z) = r.zs_write {
+                let last_write = r.color_write.is_none();
+                cl.u8(STORE_TILE_BUFFER_GENERAL)
+                    .u16(z.bits | if last_write { 0 } else { STORE_DISABLE_COLOR_CLEAR })
+                    .u32(z.addr | if last && last_write { LOADSTORE_EOF } else { 0 });
+            }
+            if r.color_write.is_some() {
+                if r.zs_write.is_some() {
+                    coords(&mut cl);
+                }
+                cl.u8(if last { STORE_MS_TILE_BUFFER_AND_EOF } else { STORE_MS_TILE_BUFFER });
+            }
         }
     }
     cl.0
+}
+
+/// The render control list of the daemon's own jobs: clear to `colour`,
+/// then per tile the binned list (when `tile_alloc` is set) and a store of
+/// the tile into the surface at `fb` with the render config `bits`.
+pub fn render_list(fb: u32, bits: u16, width: u32, height: u32, colour: u32, tile_alloc: Option<u32>) -> Vec<u8> {
+    rcl(&RenderSetup {
+        width,
+        height,
+        color_write: Some(RenderSurface { addr: fb, bits }),
+        color_read: None,
+        zs_read: None,
+        zs_write: None,
+        clear: Some(([colour; 2], 0, 0)),
+        tile_alloc,
+        decreasing_x: false,
+        decreasing_y: false,
+    })
 }
 
 /// The client side of step 2: the bin control list of one triangle,
@@ -888,8 +1002,9 @@ mod tests {
         assert_eq!(render_surface(RENDER_CONFIG_FORMAT_BGR565 | RENDER_CONFIG_MEMORY_FORMAT_T, 65, 33), Ok(128 * 64 * 2));
         assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_LT, 5, 5), Ok(8 * 8 * 4));
         assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888, 5, 5), Ok(8 * 5 * 4));
-        // BGR565 dithered, a fourth memory format, other bits: refused.
-        assert!(render_surface(0, 64, 64).is_err());
+        // BGR565 dithered is 2 bytes a pixel; a fourth memory format and
+        // other bits are refused.
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_BGR565_DITHERED, 64, 64), Ok(64 * 64 * 2));
         assert!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | 3 << 6, 64, 64).is_err());
         assert!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | 1 << 8, 64, 64).is_err());
     }
@@ -968,6 +1083,62 @@ mod tests {
         Bo { bus: 0xc400_0000, size: data.len() as u32, data, shader: None }
     }
     const RGBA_64: u32 = 64 << 8 | 64 << 20;
+
+    #[test]
+    fn loadstore_surfaces_as_linux() {
+        // Z/S, T format: 4 bytes a pixel.
+        assert_eq!(loadstore_surface(LOADSTORE_BUFFER_ZS | 1 << 4, 64, 64), Ok(64 * 64 * 4));
+        // Colour BGR565, linear.
+        assert_eq!(loadstore_surface(LOADSTORE_BUFFER_COLOR | 2 << 8, 64, 64), Ok(64 * 64 * 2));
+        // Z/S with a colour format, buffers Z and full, tiling 3, clear bits.
+        for bits in [LOADSTORE_BUFFER_ZS | 1 << 8, 3, 5, LOADSTORE_BUFFER_COLOR | 3 << 4, LOADSTORE_BUFFER_COLOR | 3 << 8, LOADSTORE_BUFFER_ZS | STORE_DISABLE_COLOR_CLEAR] {
+            assert!(loadstore_surface(bits, 64, 64).is_err(), "bits {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn render_lists_as_linux() {
+        let zs = RenderSurface { addr: 0xc800_0000, bits: LOADSTORE_BUFFER_ZS | 1 << 4 };
+        let colour = RenderSurface { addr: 0xc000_0000, bits: RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_T };
+        let setup = RenderSetup {
+            // Two 64x64 tiles.
+            width: 128,
+            height: 32,
+            color_write: Some(colour),
+            color_read: None,
+            zs_read: None,
+            zs_write: Some(zs),
+            clear: Some(([0xff00_0000; 2], 0x00ff_ffff, 0)),
+            tile_alloc: Some(0xc500_0000),
+            decreasing_x: false,
+            decreasing_y: false,
+        };
+        let r = rcl(&setup);
+        // Clear (14), None store (3 + 7), config (11), then per tile:
+        // coordinates, branch, Z/S store, coordinates, colour store.
+        assert_eq!(&r[..14], &[&[CLEAR_COLORS][..], &0xff00_0000u32.to_le_bytes(), &0xff00_0000u32.to_le_bytes(), &0x00ff_ffffu32.to_le_bytes(), &[0]].concat()[..]);
+        let tile = 3 + 5 + 7 + 3 + 1;
+        assert_eq!(r.len(), 14 + 10 + 11 + 2 * tile);
+        let t0 = &r[35..35 + tile];
+        assert_eq!(&t0[..3], &[TILE_COORDINATES, 0, 0]);
+        assert_eq!(t0[8], STORE_TILE_BUFFER_GENERAL);
+        assert_eq!(u16_at(t0, 9), zs.bits | STORE_DISABLE_COLOR_CLEAR);
+        assert_eq!(u32_at(t0, 11), zs.addr);
+        assert_eq!(&t0[15..], &[TILE_COORDINATES, 0, 0, STORE_MS_TILE_BUFFER]);
+        assert_eq!(r[r.len() - 1], STORE_MS_TILE_BUFFER_AND_EOF);
+        // Loads: colour, then (after a store in None mode) Z/S, then the tile.
+        let loads = rcl(&RenderSetup { color_read: Some(RenderSurface { addr: 0xc000_0000, bits: LOADSTORE_BUFFER_COLOR | 1 << 4 }), zs_read: Some(zs), clear: None, zs_write: None, tile_alloc: None, ..setup });
+        let t0 = &loads[11..];
+        assert_eq!(t0[0], LOAD_TILE_BUFFER_GENERAL);
+        assert_eq!(&t0[7..10], &[TILE_COORDINATES, 0, 0]);
+        assert_eq!(t0[10], STORE_TILE_BUFFER_GENERAL);
+        assert_eq!(t0[17], LOAD_TILE_BUFFER_GENERAL);
+        assert_eq!(u32_at(t0, 20), zs.addr);
+        assert_eq!(&t0[24..28], &[TILE_COORDINATES, 0, 0, STORE_MS_TILE_BUFFER]);
+        // Decreasing X: the first tile is the rightmost.
+        let back = rcl(&RenderSetup { decreasing_x: true, clear: None, zs_write: None, tile_alloc: None, ..setup });
+        assert_eq!(&back[11..14], &[TILE_COORDINATES, 1, 0]);
+    }
 
     #[test]
     fn textures_as_linux_reloc_tex() {
