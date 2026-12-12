@@ -27,6 +27,10 @@ use super::cl::{GL_ATTR_BYTES, GL_REC_BYTES, GlAttr, GlShaderRec};
 use super::qpu::Kind;
 
 /// Core DRM: GEM_CLOSE (struct drm_gem_close: handle, pad).
+// Core DRM ioctls, so libdrm (drmGetVersion, drmGetCap) and Mesa's
+// loader see a "vc4" device (Mesa stage a, redox-rpi#664).
+pub const VERSION: u64 = 0x00;
+pub const GET_CAP: u64 = 0x0C;
 pub const GEM_CLOSE: u64 = 0x09;
 pub const SUBMIT_CL: u64 = 0x40;
 pub const WAIT_SEQNO: u64 = 0x41;
@@ -348,6 +352,24 @@ mod tests {
     }
 
     #[test]
+    fn version_answer() {
+        // libdrm asks twice: lengths 0 first, then buffers that size.
+        let mut p = vec![0u8; VERSION_BYTES];
+        assert_eq!(version(&mut p), Some(()));
+        assert_eq!(u64_at(&p, 16), 3);
+        let mut p = vec![0u8; VERSION_BYTES + 3 + 8 + 21];
+        p[16..24].copy_from_slice(&3u64.to_le_bytes());
+        p[24..32].copy_from_slice(&8u64.to_le_bytes());
+        p[32..40].copy_from_slice(&21u64.to_le_bytes());
+        assert_eq!(version(&mut p), Some(()));
+        assert_eq!(&p[40..43], b"vc4");
+        assert_eq!(&p[43..51], b"20140616");
+        // Buffers that do not add up are refused.
+        let mut p = vec![0u8; VERSION_BYTES + 2];
+        assert_eq!(version(&mut p), None);
+    }
+
+    #[test]
     fn gl_record_round_trip() {
         let rec = gl_triangle_rec(0, 3, 4, 2, 0xff00_ff00);
         let (mut stream, mut unifs) = (Vec::new(), Vec::new());
@@ -412,4 +434,42 @@ mod tests {
         assert!(SubmitCl::parse(&[b.clone(), vec![0]].concat()).is_err());
         assert!(SubmitCl::parse(&b[..100]).is_err());
     }
+}
+
+/// The device as Linux's vc4 driver names it (vc4_drv.c).
+pub const DRIVER_NAME: &str = "vc4";
+pub const DRIVER_DATE: &str = "20140616";
+pub const DRIVER_DESC: &str = "Broadcom VC4 graphics";
+/// struct drm_version on the wire: three i32 versions and a pad, the
+/// three lengths (u64), then the name, date and description buffers,
+/// each as long as its length said on the way in.
+pub const VERSION_BYTES: usize = 40;
+/// DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE.
+pub const CAP_PRIME: u64 = 0x5;
+pub const CAP_SYNCOBJ: u64 = 0x13;
+pub const CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+
+/// The answer to DRM_IOCTL_VERSION in `p` (its wire form). None if the
+/// buffers do not add up to the payload.
+pub fn version(p: &mut [u8]) -> Option<()> {
+    let fixed = p.get(..VERSION_BYTES)?;
+    let lens = [u64_at(fixed, 16), u64_at(fixed, 24), u64_at(fixed, 32)];
+    let texts = [DRIVER_NAME, DRIVER_DATE, DRIVER_DESC];
+    let mut at = VERSION_BYTES;
+    for (len, text) in lens.iter().zip(texts) {
+        let len = usize::try_from(*len).ok()?;
+        let buf = p.get_mut(at..at.checked_add(len)?)?;
+        let n = len.min(text.len());
+        buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+        at += len;
+    }
+    if at != p.len() {
+        return None;
+    }
+    // Version 0.0.0, as Linux's vc4.
+    p[..12].fill(0);
+    for (i, text) in texts.iter().enumerate() {
+        p[16 + i * 8..24 + i * 8].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    }
+    Some(())
 }
