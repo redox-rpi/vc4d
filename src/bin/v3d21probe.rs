@@ -60,7 +60,8 @@
 //     the top corners the clear colour, and the checker rejected its bad
 //     cases
 //   --alloc-test: redox-rpi#1091, physically contiguous buffers of 2 to
-//     8 MiB and the number of free 4 MiB blocks; no V3D access
+//     33 MiB, the number of free 4 MiB blocks, and 50 alloc/free rounds
+//     with a leak check; no V3D access
 //   --check-only: only the checker's own cases (the good triangle job and
 //     the bad ones) and the shader check, without touching V3D (QEMU)
 //   --off: V3D power off afterwards (GRAFX, and the firmware's domain if
@@ -307,15 +308,35 @@ fn bo(len: usize, what: &str) -> Option<Dma<[u8]>> {
 }
 
 /// redox-rpi#1091: physically contiguous buffers (common::dma, the kernel's
-/// `zeroed@uc?phys_contiguous`) of growing sizes, each freed again, then as
-/// many 4 MiB buffers as the kernel gives (up to 64, so 256 MiB), to count
-/// the free blocks of the largest order. No V3D access.
+/// `zeroed@uc?phys_contiguous`) of growing sizes, each freed again; as many
+/// 4 MiB buffers as the kernel gives (up to 64, so 256 MiB); runs above
+/// 4 MiB while 4 MiB buffers are held; and 50 rounds each of 8 and 33 MiB,
+/// with the kernel's used memory compared before and after. No V3D access.
 fn alloc_test() {
     const KIB: usize = 1024;
     const MIB: usize = 1024 * KIB;
     let memory = || fs::read_to_string("/scheme/sys/memory").map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+    let used_kib = || -> Option<usize> {
+        let text = fs::read_to_string("/scheme/sys/memory").ok()?;
+        let mut words = text.split_whitespace();
+        words.find(|w| *w == "MemUsed:")?;
+        words.next()?.parse().ok()
+    };
+    let try_alloc = |len: usize, name: &str| -> Option<Dma<[u8]>> {
+        match Dma::<[u8]>::zeroed_slice(len) {
+            Ok(buf) => {
+                say(&format!("alloc: {name}: OK at phys {:#x}", buf.physical()));
+                Some(unsafe { buf.assume_init() })
+            }
+            Err(err) => {
+                say(&format!("alloc: {name}: FAIL {err}"));
+                None
+            }
+        }
+    };
     say(&format!("alloc: kernel memory before: {}", memory().unwrap_or_else(|e| format!("({e})"))));
-    for (len, name) in [
+    let mut sizes_ok = 0;
+    let sizes = [
         (2 * MIB, "2 MiB"),
         (4 * MIB - 4 * KIB, "4 MiB - 4 KiB"),
         (4 * MIB, "4 MiB"),
@@ -323,12 +344,26 @@ fn alloc_test() {
         (5 * MIB, "5 MiB"),
         (8 * MIB, "8 MiB"),
         (1920 * 1080 * 4, "1920x1080x4 (8,294,400 B)"),
-    ] {
-        match Dma::<[u8]>::zeroed_slice(len) {
-            Ok(buf) => say(&format!("alloc: {name}: OK at phys {:#x}", buf.physical())),
-            Err(err) => say(&format!("alloc: {name}: FAIL {err}")),
+        (16 * MIB, "16 MiB"),
+        (3840 * 2160 * 4, "3840x2160x4 (33,177,600 B)"),
+        (33 * MIB, "33 MiB"),
+    ];
+    for (len, name) in sizes {
+        if let Some(buf) = try_alloc(len, name) {
+            // The whole buffer is ours and zeroed: write the last byte, read
+            // the first.
+            let mut buf = buf;
+            let last = buf.len() - 1;
+            buf[last] = 0xa5;
+            if buf[0] == 0 && buf[last] == 0xa5 {
+                sizes_ok += 1;
+            } else {
+                say(&format!("alloc: {name}: buffer not zeroed or not writable"));
+            }
         }
     }
+    say(&format!("alloc: sizes {sizes_ok} of {} OK", sizes.len()));
+
     let mut held = Vec::new();
     let mut why = String::from("limit of 64 reached");
     while held.len() < 64 {
@@ -349,9 +384,47 @@ fn alloc_test() {
         held.len() * 4
     ));
     say(&format!("alloc: kernel memory with them held: {}", memory().unwrap_or_else(|e| format!("({e})"))));
+    let mixed: Vec<_> = [(8 * MIB, "8 MiB with the 4 MiB buffers held"), (33 * MIB, "33 MiB with the 4 MiB buffers held")]
+        .into_iter()
+        .filter_map(|(len, name)| try_alloc(len, name))
+        .collect();
+    let mixed_ok = mixed.len();
+    drop(mixed);
     drop(held);
     say(&format!("alloc: kernel memory after: {}", memory().unwrap_or_else(|e| format!("({e})"))));
-    say("PASS: alloc test done (results above)");
+
+    let mut rounds_ok = true;
+    for (len, name) in [(8 * MIB, "8 MiB"), (33 * MIB, "33 MiB")] {
+        let before = used_kib();
+        let mut ok = 0;
+        for _ in 0..50 {
+            if Dma::<[u8]>::zeroed_slice(len).is_ok() {
+                ok += 1;
+            }
+        }
+        let after = used_kib();
+        // Other processes allocate meanwhile; a leak of one buffer per
+        // round would be far above 1 MiB.
+        let same = matches!((before, after), (Some(b), Some(a)) if a.abs_diff(b) <= 1024);
+        rounds_ok &= ok == 50 && same;
+        say(&format!(
+            "alloc: 50 rounds of {name}: {ok} OK, kernel MemUsed {} kB before, {} kB after{}",
+            before.map_or("?".into(), |v| v.to_string()),
+            after.map_or("?".into(), |v| v.to_string()),
+            if same { "" } else { " (differs by more than 1 MiB)" }
+        ));
+    }
+    let all = sizes_ok == sizes.len() && mixed_ok == 2 && rounds_ok;
+    say(&format!(
+        "alloc: summary: sizes {sizes_ok}/{}, runs with 4 MiB held {mixed_ok}/2, rounds {}",
+        sizes.len(),
+        if rounds_ok { "OK" } else { "FAIL" }
+    ));
+    say(if all {
+        "PASS: alloc test, every size up to 33 MiB and no leak"
+    } else {
+        "FAIL: alloc test (see the lines above; on a kernel without redox-rpi#1091 everything above 4 MiB fails)"
+    });
 }
 
 fn bus(dma: &Dma<[u8]>) -> u32 {
