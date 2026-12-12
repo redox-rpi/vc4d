@@ -668,8 +668,13 @@ fn dump(id: usize, what: &str, p: &[u8]) {
     say(&format!("dump end client {id} {what}"));
 }
 
+/// Debug mode from the start (--debug, V3D21D_DEBUG): the file does not
+/// turn it off.
+static DEBUG_ALWAYS: AtomicBool = AtomicBool::new(false);
+
 /// The file whose presence turns debug logging on for clients that open
-/// /scheme/v3d from then on (a test row needs no new service file).
+/// /scheme/v3d from then on (a test row needs no new service file); once
+/// it is removed, the next client that opens runs without.
 const DEBUG_FILE: &str = "/etc/v3d21d.debug";
 
 fn debug(line: &str) {
@@ -1120,9 +1125,11 @@ impl SchemeSync for V3d21 {
         if ctx.uid != 0 || !path.trim_matches('/').is_empty() {
             return Err(Error::new(EACCES));
         }
-        if !DEBUG.load(Ordering::Relaxed) && fs::metadata(DEBUG_FILE).is_ok() {
-            DEBUG.store(true, Ordering::Relaxed);
-            say(&format!("{DEBUG_FILE} found: debug logging from now on"));
+        // Looked at on every open, so removing the file ends debug mode
+        // for the next client (redox-rpi#1113, Test 995).
+        let wanted = DEBUG_ALWAYS.load(Ordering::Relaxed) || fs::metadata(DEBUG_FILE).is_ok();
+        if wanted != DEBUG.swap(wanted, Ordering::Relaxed) {
+            say(&format!("{DEBUG_FILE} {}: debug logging {}", if wanted { "found" } else { "gone" }, if wanted { "on" } else { "off" }));
         }
         let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1, prime_import: None }));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
@@ -1187,6 +1194,7 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
     common::init();
     if std::env::args().any(|a| a == "--debug") || std::env::var_os("V3D21D_DEBUG").is_some() {
         DEBUG.store(true, Ordering::Relaxed);
+        DEBUG_ALWAYS.store(true, Ordering::Relaxed);
     }
     let dtb = fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let bcm2837 = fdt::Fdt::new(&dtb).ok().is_some_and(|f| f.root().compatible().all().any(|c| c == "brcm,bcm2837"));
