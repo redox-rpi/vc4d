@@ -250,6 +250,26 @@ pub fn bytes(code: &[u64]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// The shaders of the triangle as C arrays for `c/vc4tri.c`, which
+    /// draws it through relibc's ioctl() (redox-rpi#1104).
+    fn c_header() -> String {
+        let mut h = String::from("/* The triangle's shaders, from src/bin/v3d21/qpu.rs: FLAT_COLOUR,\n * pass_through(3) and pass_through(7). Generated; the test\n * c_header_matches checks it. Do not edit. */\n");
+        for (name, code) in [("vc4tri_fs", FLAT_COLOUR.to_vec()), ("vc4tri_vs", pass_through(3)), ("vc4tri_cs", pass_through(7))] {
+            h += &format!("static const uint64_t {name}[] = {{\n");
+            for i in code {
+                h += &format!("    0x{i:016x}ull,\n");
+            }
+            h += "};\n";
+        }
+        h
+    }
+
+    #[test]
+    fn c_header_matches() {
+        let want = c_header();
+        assert!(include_str!("../../../c/vc4tri_shaders.h") == want, "c/vc4tri_shaders.h is out of date; it should be:\n{want}");
+    }
+
     #[test]
     fn known_encodings() {
         // As in the widely used VideoCore IV hello-triangle shader:

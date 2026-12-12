@@ -42,6 +42,14 @@
 // long bin and render took with what woke the daemon. ERRSTAT is logged,
 // never a reason to fail a job (bit 8 VPMEFNA, Pi test 976).
 //
+// Logging: a line per job or per refused call costs more than the job
+// on a serial console (Pi test 987: renders woke late after the refusal
+// lines). So these lines are debug only (`v3d21d --debug`, or
+// V3D21D_DEBUG set); each client gets one summary line when its file is
+// closed: jobs, bin and render min/median/max, wakeups, jobs over 2 ms
+// with the slowest, ERRSTAT values and refusals by errno. Start, reset
+// and failures are always logged.
+//
 // If V3D does not power up (QEMU has none), v3d21d serves the scheme
 // anyway with jobs checked but never run, and GET_PARAM V3D_IDENT0
 // answers 0, so a client can tell (v3d21client --check-only).
@@ -55,6 +63,8 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::process;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::dma::Dma;
@@ -403,7 +413,7 @@ impl Gpu {
 
     /// vc4_flush_caches(), the bin job on thread 0 and, once it flushed
     /// (FLDONE), the render job on thread 1 (FRDONE). Err after a timeout.
-    fn run(&mut self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<(), String> {
+    fn run(&mut self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<JobTimes, String> {
         let clock = self.clock();
         self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
         self.v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
@@ -424,11 +434,9 @@ impl Gpu {
         let Some(render) = self.wait(V3D_RFC, rfc) else {
             return Err(format!("the render job did not end within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
         };
-        say(&format!(
-            "job {job}: bin {bin}, render {render}; ERRSTAT before {before}, after bin {after_bin}, after render {}; clock: {clock}",
-            errstat(self.v3d.read(V3D_ERRSTAT))
-        ));
-        Ok(())
+        let after_render = errstat(self.v3d.read(V3D_ERRSTAT));
+        debug(&format!("job {job}: bin {bin}, render {render}; ERRSTAT before {before}, after bin {after_bin}, after render {after_render}; clock: {clock}"));
+        Ok(JobTimes { job, bin, render, errstat: after_render, clock })
     }
 
     /// vc4_reset(): GRAFX off and on again, then the interrupts.
@@ -448,10 +456,106 @@ struct V3d21 {
     seqno: u64,
 }
 
-/// Logs why a call was refused and returns the error for it.
+/// Counts a refused call for the client's summary, logs why at debug
+/// level, and returns the error for it.
 fn refuse(id: usize, what: &str, why: impl Display, errno: i32) -> Error {
-    say(&format!("client {id}: {what} refused: {why}"));
+    debug(&format!("client {id}: {what} refused: {why}"));
+    stats(id, |st| *st.refused.entry(errno).or_insert(0) += 1);
     Error::new(errno)
+}
+
+/// One job's times, for the client's summary.
+struct JobTimes {
+    job: u64,
+    bin: Waited,
+    render: Waited,
+    errstat: String,
+    clock: String,
+}
+
+/// What a client's file did, logged as one line when it is closed.
+#[derive(Default)]
+struct Stats {
+    jobs: Vec<JobTimes>,
+    checked: u32,
+    refused: BTreeMap<i32, u32>,
+}
+
+/// Jobs kept per client for the summary; later ones only count.
+const STATS_JOBS: usize = 4096;
+/// A phase at or above this is named in the summary.
+const SLOW: Duration = Duration::from_millis(2);
+
+static STATS: Mutex<BTreeMap<usize, Stats>> = Mutex::new(BTreeMap::new());
+static DEBUG: AtomicBool = AtomicBool::new(false);
+
+fn stats<T>(id: usize, f: impl FnOnce(&mut Stats) -> T) -> T {
+    f(STATS.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default())
+}
+
+fn debug(line: &str) {
+    if DEBUG.load(Ordering::Relaxed) {
+        say(line);
+    }
+}
+
+fn errno_name(errno: i32) -> String {
+    match errno {
+        EINVAL => "EINVAL".into(),
+        ENOENT => "ENOENT".into(),
+        ENOMEM => "ENOMEM".into(),
+        EIO => "EIO".into(),
+        EACCES => "EACCES".into(),
+        EBADF => "EBADF".into(),
+        ENOSYS => "ENOSYS".into(),
+        n => format!("errno {n}"),
+    }
+}
+
+/// min/median/max in microseconds.
+fn spread(mut us: Vec<u128>) -> String {
+    us.sort_unstable();
+    match us.len() {
+        0 => "-".into(),
+        n => format!("{}/{}/{}", us[0], us[n / 2], us[n - 1]),
+    }
+}
+
+/// The summary line of a client's file.
+fn summary(id: usize, st: &Stats, bos: usize) -> String {
+    let mut line = format!("client {id}: closed");
+    if !st.jobs.is_empty() {
+        let (mut irqs, mut timers, mut stale, mut spins) = (0, 0, 0, 0);
+        for w in st.jobs.iter().flat_map(|j| [&j.bin, &j.render]) {
+            (irqs, timers, stale, spins) = (irqs + w.irqs, timers + w.timers, stale + w.stale, spins + w.spins);
+        }
+        let slow = st.jobs.iter().filter(|j| j.bin.time >= SLOW || j.render.time >= SLOW).count();
+        let worst = st.jobs.iter().max_by_key(|j| j.bin.time + j.render.time).expect("jobs");
+        let mut errstats: Vec<&str> = st.jobs.iter().map(|j| j.errstat.as_str()).collect();
+        errstats.sort_unstable();
+        errstats.dedup();
+        line += &format!(
+            "; {} job(s) run: bin {} us, render {} us (min/median/max); wakeups {irqs} interrupt, {timers} timer, {stale} stale, {spins} spin looks; {slow} with a phase of {} ms or more; slowest job {}: bin {}, render {}, clock: {}; ERRSTAT after render: {}",
+            st.jobs.len(),
+            spread(st.jobs.iter().map(|j| j.bin.time.as_micros()).collect()),
+            spread(st.jobs.iter().map(|j| j.render.time.as_micros()).collect()),
+            SLOW.as_millis(),
+            worst.job,
+            worst.bin,
+            worst.render,
+            worst.clock,
+            errstats.join(", "),
+        );
+    }
+    if st.checked > 0 {
+        line += &format!("; {} job(s) checked, not run (no V3D)", st.checked);
+    }
+    let refused: u32 = st.refused.values().sum();
+    if refused > 0 {
+        let by: Vec<String> = st.refused.iter().map(|(e, n)| format!("{n} {}", errno_name(*e))).collect();
+        line += &format!("; {refused} call(s) refused ({})", by.join(", "));
+    }
+    line + &format!("; {bos} BO(s) freed")
 }
 
 fn need(id: usize, what: &str, payload: &[u8], bytes: usize) -> Result<()> {
@@ -511,7 +615,7 @@ impl V3d21 {
                 mem[..size].copy_from_slice(code);
                 let info = fragment.as_ref().or(vertex.as_ref()).map(|i| (i.instructions, i.uniforms)).unwrap_or_default();
                 let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied() })?;
-                say(&format!(
+                debug(&format!(
                     "client {id}: shader BO {handle}: {} instructions, {} uniform(s), fragment shader {}, vertex shader {}",
                     info.0,
                     info.1,
@@ -678,7 +782,7 @@ impl V3d21 {
 
         *seqno += 1;
         let n = *seqno;
-        say(&format!(
+        debug(&format!(
             "client {id}: job {n}: {width}x{height}, {} BOs, bin list {} -> {} bytes, {} GL record(s), {} primitive(s)",
             own.len(),
             s.bin_cl.len(),
@@ -687,27 +791,34 @@ impl V3d21 {
             v.primitives
         ));
         match gpu {
-            None => say(&format!("job {n}: checked, not run (no V3D)")),
-            Some(g) => {
-                if let Err(why) = g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32)) {
-                    say(&format!("job {n}: {why}; V3D reset"));
+            None => {
+                debug(&format!("job {n}: checked, not run (no V3D)"));
+                stats(id, |st| st.checked += 1);
+            }
+            Some(g) => match g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32)) {
+                Ok(times) => stats(id, |st| {
+                    if st.jobs.len() < STATS_JOBS {
+                        st.jobs.push(times);
+                    }
+                }),
+                Err(why) => {
+                    say(&format!("client {id}: job {n}: {why}; V3D reset"));
                     if let Err(why) = g.reset() {
                         say(&format!("V3D reset failed: {why}; jobs are checked, not run, from now on"));
                         *gpu = None;
                     }
                     return Err(Error::new(EIO));
                 }
-            }
+            },
         }
         p[uapi::SUBMIT_CL_SEQNO_AT..uapi::SUBMIT_CL_SEQNO_AT + 8].copy_from_slice(&n.to_le_bytes());
         Ok(0)
     }
 
     fn release(&mut self, id: usize) {
-        if let Some(Handle::Client(client)) = self.handles.remove(id)
-            && !client.bos.is_empty()
-        {
-            say(&format!("client {id}: closed, {} BO(s) freed", client.bos.len()));
+        let st = STATS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
+        if let Some(Handle::Client(client)) = self.handles.remove(id) {
+            say(&summary(id, &st, client.bos.len()));
         }
     }
 }
@@ -786,6 +897,9 @@ fn main() {
 
 fn daemon(daemon: daemon::SchemeDaemon) -> ! {
     common::init();
+    if std::env::args().any(|a| a == "--debug") || std::env::var_os("V3D21D_DEBUG").is_some() {
+        DEBUG.store(true, Ordering::Relaxed);
+    }
     let dtb = fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let bcm2837 = fdt::Fdt::new(&dtb).ok().is_some_and(|f| f.root().compatible().all().any(|c| c == "brcm,bcm2837"));
     if !bcm2837 {
