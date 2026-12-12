@@ -158,6 +158,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
     let moves = [(16, 16), (channel.width / 2, channel.height / 2)];
 
     debug_939_regs();
+    debug_939_write_probe();
     println!("vc4d: check: clearing HVS errors (Test 939 debug, first HVS register write)");
     hvs.clear_errors(index);
     println!("vc4d: check: HVS errors cleared (Test 939 debug)");
@@ -258,4 +259,34 @@ fn debug_939_regs() {
         ],
     );
     dump("armctrl", 0x3f00_b000, &[("ARM_CONTROL0", 0x000), ("ARM_CONTROL1", 0x440), ("ARM_STATUS", 0x444), ("ARM_ERRHALT", 0x448)]);
+}
+
+/// Test 939 debug (BCM2837 only, not for merge): which ARM writes to the HVS
+/// fault under rof. Each write puts back the value just read and reads it
+/// again, so the write completes (and a bus error arrives) before the next
+/// line. Order: display list memory, then a plain register, then (in the
+/// check itself) SCALER_DISPSTAT.
+fn debug_939_write_probe() {
+    const HVS: usize = 0x3f40_0000;
+    const LEN: usize = 0x6000;
+    let base = match unsafe { common::physmap(HVS, LEN, common::Prot::RW, common::MemoryType::DeviceMemory) } {
+        Ok(base) => base as *mut u32,
+        Err(err) => {
+            println!("vc4d: check: probe939 cannot map the HVS RW: {err}");
+            return;
+        }
+    };
+    let probe = |name: &str, off: usize| {
+        let v = unsafe { base.add(off / 4).read_volatile() };
+        println!("vc4d: check: probe939 writing {name} [{off:#x}] = {v:#010x} (ARM write to the HVS)");
+        unsafe { base.add(off / 4).write_volatile(v) };
+        let back = unsafe { base.add(off / 4).read_volatile() };
+        println!("vc4d: check: probe939 {name} write ok, read back {back:#010x}");
+    };
+    // The last word of display list memory: no list of the firmware or of
+    // vc4d reaches it.
+    probe("dlist last word", 0x2000 + 0x4000 - 4);
+    probe("DISPEOLN", 0x18);
+    probe("DISPPROF", 0x10);
+    let _ = unsafe { syscall::funmap(base as usize, LEN) };
 }
