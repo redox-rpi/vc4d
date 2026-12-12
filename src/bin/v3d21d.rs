@@ -44,11 +44,22 @@
 //
 // Logging: a line per job or per refused call costs more than the job
 // on a serial console (Pi test 987: renders woke late after the refusal
-// lines). So these lines are debug only (`v3d21d --debug`, or
-// V3D21D_DEBUG set); each client gets one summary line when its file is
-// closed: jobs, bin and render min/median/max, wakeups, jobs over 2 ms
-// with the slowest, ERRSTAT values and refusals by errno. Start, reset
-// and failures are always logged.
+// lines). So these lines are debug only (`v3d21d --debug`, V3D21D_DEBUG
+// set, or /etc/v3d21d.debug present when a client opens); each client
+// gets one summary line when its file is closed: jobs, bin and render
+// min/median/max, wakeups, jobs over 2 ms with the slowest, ERRSTAT
+// values and refusals by errno. Start, reset and failures are always
+// logged.
+//
+// Debug mode also helps to find what a client like Mesa's vc4 driver
+// needs (redox-rpi#664, Mesa stage a): refused SUBMIT_CL and
+// CREATE_SHADER_BO payloads are logged as hex, and a shader that fails
+// the check is kept as a plain BO instead of refused, so the client goes
+// on to SUBMIT_CL. Such a BO is never a checked shader, so no job can run
+// it: the shader record check refuses the job.
+//
+// DRM_IOCTL_VERSION answers "vc4" and GET_CAP answers 0 (no PRIME, no
+// sync objects), so libdrm and Mesa's loader find the vc4 driver.
 //
 // If V3D does not power up (QEMU has none), v3d21d serves the scheme
 // anyway with jobs checked but never run, and GET_PARAM V3D_IDENT0
@@ -493,6 +504,24 @@ fn stats<T>(id: usize, f: impl FnOnce(&mut Stats) -> T) -> T {
     f(STATS.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default())
 }
 
+/// Debug only: the payload of a refused call as hex lines, for offline
+/// checks against the validators (Mesa stage a, redox-rpi#664).
+fn dump(id: usize, what: &str, p: &[u8]) {
+    if !DEBUG.load(Ordering::Relaxed) {
+        return;
+    }
+    say(&format!("dump client {id} {what} {} bytes", p.len()));
+    for (i, chunk) in p.chunks(64).enumerate() {
+        let hex: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
+        say(&format!("dump {:05x} {hex}", i * 64));
+    }
+    say(&format!("dump end client {id} {what}"));
+}
+
+/// The file whose presence turns debug logging on for clients that open
+/// /scheme/v3d from then on (a test row needs no new service file).
+const DEBUG_FILE: &str = "/etc/v3d21d.debug";
+
 fn debug(line: &str) {
     if DEBUG.load(Ordering::Relaxed) {
         say(line);
@@ -609,7 +638,18 @@ impl V3d21 {
                 let fragment = qpu::validate_kind(code, Kind::Fragment);
                 let vertex = qpu::validate_kind(code, Kind::Vertex);
                 if let (Err(f), Err(v)) = (&fragment, &vertex) {
-                    return Err(refuse(id, "CREATE_SHADER_BO", format!("as a fragment shader: {f}; as a vertex shader: {v}"), EINVAL));
+                    let why = format!("as a fragment shader: {f}; as a vertex shader: {v}");
+                    if !DEBUG.load(Ordering::Relaxed) {
+                        return Err(refuse(id, "CREATE_SHADER_BO", why, EINVAL));
+                    }
+                    // Debug only (Mesa stage a): keep the code as a plain
+                    // BO, so the client goes on to SUBMIT_CL and shows
+                    // what else it sends. A BO without a checked shader
+                    // can never be a job's shader: the record check
+                    // refuses it.
+                    say(&format!("client {id}: CREATE_SHADER_BO: debug: kept unchecked ({why})"));
+                    stats(id, |st| *st.refused.entry(EINVAL).or_insert(0) += 1);
+                    dump(id, "CREATE_SHADER_BO", p);
                 }
                 let mut mem = alloc(size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
                 mem[..size].copy_from_slice(code);
@@ -660,7 +700,29 @@ impl V3d21 {
                 }
                 Ok(0)
             }
-            uapi::SUBMIT_CL => self.submit(id, p),
+            uapi::SUBMIT_CL => {
+                let done = self.submit(id, p);
+                if done.is_err() {
+                    dump(id, "SUBMIT_CL", p);
+                }
+                done
+            }
+            uapi::VERSION => {
+                self.client(id)?;
+                uapi::version(p).ok_or_else(|| refuse(id, "VERSION", format!("{} bytes do not match the lengths", p.len()), EINVAL))?;
+                Ok(0)
+            }
+            uapi::GET_CAP => {
+                need(id, "GET_CAP", p, 16)?;
+                self.client(id)?;
+                let value = match u64_at(p, 0) {
+                    // No PRIME and no sync objects: Mesa waits by seqno.
+                    1..=uapi::CAP_SYNCOBJ_TIMELINE => 0u64,
+                    n => return Err(refuse(id, "GET_CAP", format!("capability {n:#x}"), EINVAL)),
+                };
+                p[8..16].copy_from_slice(&value.to_le_bytes());
+                Ok(0)
+            }
             _ => Err(refuse(id, "ioctl", format!("function {func:#x}"), ENOSYS)),
         }
     }
@@ -835,6 +897,10 @@ impl SchemeSync for V3d21 {
         // V3D 2.1 reaches all memory: root only.
         if ctx.uid != 0 || !path.trim_matches('/').is_empty() {
             return Err(Error::new(EACCES));
+        }
+        if !DEBUG.load(Ordering::Relaxed) && fs::metadata(DEBUG_FILE).is_ok() {
+            DEBUG.store(true, Ordering::Relaxed);
+            say(&format!("{DEBUG_FILE} found: debug logging from now on"));
         }
         let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1 }));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
