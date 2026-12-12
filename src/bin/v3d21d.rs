@@ -149,6 +149,13 @@ impl Gpu {
     /// the crystal during the power-up (vc4d#51); then
     /// vc4_v3d_init_hw().
     fn power_up(&self) -> std::result::Result<(), String> {
+        // The async bridge block is always powered: a safe first read. No
+        // "brdg" (QEMU, another SoC) means no V3D here, and no watchdog
+        // (QEMU resets at once when it is armed).
+        let id = self.asb.read(ASB_AXI_BRDG_ID);
+        if id != BCM2835_BRDG_ID {
+            return Err(format!("bridge id {id:#x}, not \"brdg\" ({BCM2835_BRDG_ID:#x}): no V3D 2.1 here"));
+        }
         // bcm2835_wdt_start()
         self.pm.write(PM_WDOG, PM_PASSWORD | ((WATCHDOG_SECS << 16) & PM_WDOG_TIME_SET));
         let cur = self.pm.read(PM_RSTC);
