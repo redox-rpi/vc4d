@@ -40,6 +40,8 @@
 //     count is within 2 % of the area, its centre has the triangle colour,
 //     the top corners the clear colour, and the checker rejected its bad
 //     cases
+//   --check-only: only the checker's own cases (the good triangle job and
+//     the bad ones) and the shader check, without touching V3D (QEMU)
 //   --off: V3D power off again afterwards, if v3d21probe switched it on
 //   --no-watchdog: do not arm the SoC watchdog around the V3D accesses
 //
@@ -495,6 +497,34 @@ fn main() {
     let colour = number("--colour", 0xff33_6699);
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
+    }
+    if flag("--check-only") {
+        let ok = checker_self_test(width, height) && {
+            let shader = qpu::bytes(&qpu::FLAT_COLOUR);
+            let info = qpu::validate(&shader);
+            let indices = [0u8, 1, 2, 0];
+            let vertices = [0u8; 36];
+            let bos = [
+                cl::Bo { bus: 0xc000_0000, size: shader.len() as u32, data: &shader, shader: info.clone().ok() },
+                cl::Bo { bus: 0xc000_1000, size: 4, data: &indices, shader: None },
+                cl::Bo { bus: 0xc000_2000, size: 36, data: &vertices, shader: None },
+            ];
+            let recs = [cl::NvShaderRec { flags: 1, stride: 12, varyings: 0, shader_bo: 0, vertex_bo: 2, vertex_offset: 0, uniforms: vec![0xff00_ff00] }];
+            let bcl = cl::triangle_bcl(width, height, 1, 2);
+            let layout = cl::Layout { tile_state: 0xc010_0000, tile_alloc: 0xc020_0000, tile_alloc_size: 0x4_0000, recs: 0xc030_0000, uniforms: 0xc040_0000 };
+            match (info, cl::validate(&cl::BinJob { bcl: &bcl, recs: &recs, bos: &bos, width, height }, &layout)) {
+                (Ok(i), Ok(v)) => {
+                    say(&format!("checker: accepted the triangle job: shader {} instructions, bin list {} -> {} bytes, {} primitive(s)", i.instructions, bcl.len(), v.bcl.len(), v.primitives));
+                    true
+                }
+                (i, v) => {
+                    say(&format!("checker: FAIL: the triangle job: shader {:?}, bin list {:?}", i.err(), v.err()));
+                    false
+                }
+            }
+        };
+        say(&format!("{}: checker only, no V3D access", if ok { "PASS" } else { "FAIL" }));
+        std::process::exit(if ok { 0 } else { 1 });
     }
     common::init();
 

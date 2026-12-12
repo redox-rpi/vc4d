@@ -30,7 +30,6 @@
 use super::qpu::ShaderInfo;
 
 // vc4_packet.h
-pub const HALT: u8 = 0;
 pub const NOP: u8 = 1;
 pub const FLUSH: u8 = 4;
 pub const FLUSH_ALL: u8 = 5;
