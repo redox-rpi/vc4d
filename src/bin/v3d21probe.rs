@@ -65,6 +65,12 @@
 //   --fw-settle MS: wait after the firmware's domain (default 5)
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
+//   --v3d-slow: the V3D clock from the 19.2 MHz crystal during the GRAFX
+//     power-up, then back to what it was (clk-bcm2835's off/set/on). Pi
+//     test 970: POWOK comes only while the firmware runs V3D at PLLA/3,
+//     never at PLLA/2 (its turbo: the first 60 s after boot and whenever
+//     the ARM clock is at its maximum); start.elf sets a slow clock before
+//     its own power-up (rof)
 //   --watch S: no V3D access, only a log for up to S seconds: once a second
 //     a 10 ms POWUP test (switched off again at once), with the uptime,
 //     PM_GRAFX/IMAGE/RSTC, the clock manager's VPU/H264/ISP/V3D clocks
@@ -559,6 +565,7 @@ fn main() {
     let retry = !flag("--no-retry");
     let power_wait = number("--power-wait", 120);
     let watch_secs = number("--watch", 0);
+    let v3d_slow = flag("--v3d-slow");
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
@@ -636,13 +643,18 @@ fn main() {
     }
 
     let asb = Regs::map(ASB_PHYS, 0x1000, "asb");
+    let cm = Regs::map(CM_PHYS, 0x1000, "cm");
     let mut grafx_done = false;
     if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
         say(&format!("V3D_IDENT0 {:#010x}: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
         let start = Instant::now();
         let mut attempt = 0;
         loop {
+            let saved = v3d_slow.then(|| cm_v3d_slow(&cm));
             let result = grafx_power_on(&pm, &asb, hold);
+            if let Some(saved) = saved {
+                cm_v3d_restore(&cm, saved);
+            }
             QUIET.store(false, Ordering::Relaxed);
             match result {
                 Ok(()) => {
@@ -897,6 +909,54 @@ fn read_v3d_power() -> String {
 // drivers/clk/bcm/clk-bcm2835.c: clock manager registers (CTL, DIV).
 const CM_PHYS: usize = 0x3f10_1000;
 const CM_CLOCKS: [(usize, &str); 4] = [(0x008, "VPU"), (0x028, "H264"), (0x030, "ISP"), (0x038, "V3D")];
+
+const CM_PASSWORD: u32 = 0x5a00_0000;
+const CM_V3DCTL: usize = 0x038;
+const CM_V3DDIV: usize = 0x03c;
+const CM_ENABLE: u32 = 1 << 4;
+const CM_BUSY: u32 = 1 << 7;
+const CM_SRC_MASK: u32 = 0xf;
+const CM_SRC_OSC: u32 = 1;
+
+/// bcm2835_clock_off(): ENAB off, then wait until BUSY is gone.
+fn cm_v3d_off(cm: &Regs) {
+    cm.write(CM_V3DCTL, CM_PASSWORD | (cm.read(CM_V3DCTL) & 0x00ff_ffff & !CM_ENABLE));
+    if !poll(Duration::from_millis(10), || cm.read(CM_V3DCTL) & CM_BUSY == 0) {
+        say(&format!("CM_V3DCTL still busy: {:#x}", cm.read(CM_V3DCTL)));
+    }
+}
+
+/// The V3D clock from the crystal (19.2 MHz, divider 1); returns CTL/DIV
+/// as they were.
+fn cm_v3d_slow(cm: &Regs) -> (u32, u32) {
+    let saved = (cm.read(CM_V3DCTL) & 0x00ff_ffff, cm.read(CM_V3DDIV) & 0x00ff_ffff);
+    cm_v3d_off(cm);
+    cm.write(CM_V3DDIV, CM_PASSWORD | (1 << 12));
+    let ctl = (saved.0 & !CM_ENABLE & !CM_SRC_MASK) | CM_SRC_OSC;
+    cm.write(CM_V3DCTL, CM_PASSWORD | ctl);
+    cm.write(CM_V3DCTL, CM_PASSWORD | ctl | CM_ENABLE);
+    say(&format!(
+        "V3D clock from the crystal for the power-up: CM_V3DCTL {:#x} -> {:#x}, CM_V3DDIV {:#x} -> {:#x}",
+        saved.0,
+        cm.read(CM_V3DCTL),
+        saved.1,
+        cm.read(CM_V3DDIV)
+    ));
+    saved
+}
+
+/// The V3D clock back to the CTL/DIV `cm_v3d_slow` saved.
+fn cm_v3d_restore(cm: &Regs, (ctl, div): (u32, u32)) {
+    cm_v3d_off(cm);
+    cm.write(CM_V3DDIV, CM_PASSWORD | div);
+    cm.write(CM_V3DCTL, CM_PASSWORD | (ctl & !CM_ENABLE));
+    cm.write(CM_V3DCTL, CM_PASSWORD | ctl);
+    say(&format!(
+        "V3D clock back: CM_V3DCTL {:#x}, CM_V3DDIV {:#x}",
+        cm.read(CM_V3DCTL),
+        cm.read(CM_V3DDIV)
+    ));
+}
 
 /// The state that `--watch` logs when it changes.
 fn watch_state(pm: &Regs, cm: &Regs) -> String {
