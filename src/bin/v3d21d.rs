@@ -62,8 +62,22 @@
 // on to SUBMIT_CL. Such a BO is never a checked shader, so no job can run
 // it: the shader record check refuses the job.
 //
-// DRM_IOCTL_VERSION answers "vc4" and GET_CAP answers 0 (no PRIME, no
-// sync objects), so libdrm and Mesa's loader find the vc4 driver.
+// DRM_IOCTL_VERSION answers "vc4", so libdrm and Mesa's loader find the vc4
+// driver. GET_CAP: PRIME import, no sync objects (Mesa waits by seqno).
+//
+// Display buffers (redox-rpi#1113, as v3dd for the Pi 400, #670): a client
+// can hand v3d21d a PRIME fd of a vc4d dumb buffer (relibc sends it when
+// PRIME_FD_TO_HANDLE names another driver's fd, experiment drm-prime).
+// v3d21d checks that it is one by asking /scheme/display.vc4 to import it
+// (check_prime_fd()), maps it, and looks up its physical pages. V3D 2.1
+// has no MMU, so the pages must be contiguous; the BO then lies at
+// RAM_BUS | physical address like any other, and V3D renders straight
+// into memory the display shows. Such a BO can be a render target, a
+// texture or vertex data; it is never a shader (CREATE_SHADER_BO makes
+// BOs of its own). vc4d's buffers are normal cached memory, because the
+// CPU draws into them too, so v3d21d cleans and invalidates the CPU caches
+// over a job's imported BOs before and after the job. The fd stays open
+// while the BO exists, so the buffer outlives the display's handle.
 //
 // If V3D does not power up (QEMU has none), v3d21d serves the scheme
 // anyway with jobs checked but never run, and GET_PARAM V3D_IDENT0
@@ -208,8 +222,130 @@ impl Irq {
     }
 }
 
+/// A BO's memory: v3d21d's own, or another driver's buffer imported
+/// through a PRIME fd.
+enum Mem {
+    Own(Dma<[u8]>),
+    Imported(Imported),
+}
+
+/// A vc4d buffer, mapped into v3d21d through its PRIME fd, which stays
+/// open: the fd keeps the buffer alive.
+struct Imported {
+    _file: File,
+    addr: usize,
+    bytes: usize,
+    physical: usize,
+}
+
+impl Drop for Imported {
+    fn drop(&mut self) {
+        let _ = unsafe { syscall::funmap(self.addr, self.bytes) };
+    }
+}
+
+impl Mem {
+    fn physical(&self) -> usize {
+        match self {
+            Mem::Own(dma) => dma.physical(),
+            Mem::Imported(imp) => imp.physical,
+        }
+    }
+}
+
+impl std::ops::Deref for Mem {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Mem::Own(dma) => dma,
+            Mem::Imported(imp) => unsafe { std::slice::from_raw_parts(imp.addr as *const u8, imp.bytes) },
+        }
+    }
+}
+
+/// Cleans and invalidates the CPU's data cache over a range, to the point
+/// of coherency, as v3dd does: before a job, so V3D (which reads and
+/// writes past the CPU caches) sees what the CPU wrote; after it, so the
+/// CPU reads no stale lines. User space may: the bootloader sets
+/// SCTLR_EL1.UCI.
+fn clean_invalidate(addr: usize, bytes: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let line = 4usize << ((ctr >> 16) & 0xf);
+        let mut at = addr & !(line - 1);
+        while at < addr + bytes {
+            core::arch::asm!("dc civac, {}", in(reg) at);
+            at += line;
+        }
+        core::arch::asm!("dsb sy");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (addr, bytes);
+}
+
+/// The largest buffer v3d21d imports: two 1920x1080 XRGB8888 screens'
+/// worth; physically contiguous anyway.
+const IMPORT_MAX: usize = 32 << 20;
+
+/// The display scheme whose buffers v3d21d imports.
+const IMPORT_SCHEME: &str = "/scheme/display.vc4";
+
+/// The VT v3d21d opens on the display scheme to check a PRIME fd (as
+/// v3dd): opening it only creates its state in driver-graphics, and no
+/// console has a VT number this high.
+const CHECK_VT: usize = 0xFFFF;
+
+/// v3dd's check_prime_fd(): a PRIME fd's own answers (fpath, fstat) come
+/// from whichever scheme owns it and prove nothing. v3d21d opens the
+/// display scheme itself and asks it to import the fd, with both fds in
+/// one call: the kernel allows that only for fds of one scheme (EXDEV
+/// otherwise), and driver-graphics refuses an fd that is not one of its
+/// exported buffers. Its handle goes when v3d21d's display fd closes.
+fn check_prime_fd(file: &File) -> std::result::Result<(), String> {
+    let display = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("{IMPORT_SCHEME}/{CHECK_VT}"))
+        .map_err(|err| format!("{IMPORT_SCHEME}: open: {err}"))?;
+    let fds = [display.as_raw_fd() as usize, file.as_raw_fd() as usize];
+    match syscall::call_wo(&fds[..], &[], syscall::CallFlags::empty(), &[uapi::PRIME_FD_TO_HANDLE]) {
+        Ok(_) => Ok(()),
+        Err(err) if err.errno == syscall::error::EXDEV => Err(format!("the fd is not {IMPORT_SCHEME}'s")),
+        Err(err) => Err(format!("the fd is {IMPORT_SCHEME}'s but no buffer ({err})")),
+    }
+}
+
+/// Maps a checked PRIME fd and finds its physical pages: they must be
+/// contiguous, as V3D 2.1 has no MMU.
+fn import(file: File) -> std::result::Result<Imported, String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = file;
+    let bytes = file.seek(SeekFrom::End(0)).map_err(|err| format!("size: {err}"))? as usize;
+    if bytes == 0 || bytes > IMPORT_MAX || bytes % PAGE != 0 {
+        return Err(format!("buffer of {bytes} bytes (whole pages, at most {IMPORT_MAX})"));
+    }
+    let map = syscall::Map { offset: 0, size: bytes, flags: MapFlags::PROT_READ | MapFlags::PROT_WRITE | MapFlags::MAP_SHARED, ..Default::default() };
+    let addr = unsafe { syscall::fmap(file.as_raw_fd() as usize, &map) }.map_err(|err| format!("fmap: {err}"))?;
+    let mut imported = Imported { _file: file, addr, bytes, physical: 0 };
+    let translate = common::VirtaddrTranslationHandle::new().map_err(|err| format!("translation handle: {err}"))?;
+    for page in 0..bytes / PAGE {
+        let phys = translate.translate(addr + page * PAGE).map_err(|err| format!("page {page}: {err}"))?;
+        if page == 0 {
+            imported.physical = phys;
+        } else if phys != imported.physical + page * PAGE {
+            return Err(format!("page {page} at {phys:#x}, not contiguous after {:#x}: V3D 2.1 has no MMU", imported.physical));
+        }
+    }
+    if imported.physical + bytes > 1 << 30 {
+        return Err(format!("at {:#x}, above the 1 GiB V3D sees", imported.physical));
+    }
+    Ok(imported)
+}
+
 struct Bo {
-    mem: Dma<[u8]>,
+    mem: Mem,
     /// Bytes the client asked for; the BO is whole pages.
     size: u32,
     /// Set for a shader BO: what the check found, per stage.
@@ -224,6 +360,13 @@ impl Bo {
     fn is_shader(&self) -> bool {
         self.fragment.is_some() || self.vertex.is_some()
     }
+    /// An imported BO's range in v3d21d, for cache maintenance.
+    fn imported(&self) -> Option<(usize, usize)> {
+        match &self.mem {
+            Mem::Imported(imp) => Some((imp.addr, imp.bytes)),
+            Mem::Own(_) => None,
+        }
+    }
 }
 
 /// Zeroed, physically contiguous memory, whole pages.
@@ -235,6 +378,9 @@ fn alloc(bytes: usize) -> std::result::Result<Dma<[u8]>, String> {
 struct Client {
     bos: BTreeMap<u32, Bo>,
     next: u32,
+    /// The BO of the last imported PRIME fd, until PRIME_FD_TO_HANDLE
+    /// without a payload asks for it.
+    prime_import: Option<u32>,
 }
 
 enum Handle {
@@ -628,7 +774,7 @@ impl V3d21 {
                     return Err(refuse(id, "CREATE_BO", format!("size {size}, flags {flags:#x}"), EINVAL));
                 }
                 let mem = alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?;
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None })?;
+                let handle = self.insert(id, Bo { mem: Mem::Own(mem), size: size as u32, fragment: None, vertex: None })?;
                 p[8..12].copy_from_slice(&handle.to_le_bytes());
                 Ok(0)
             }
@@ -658,7 +804,7 @@ impl V3d21 {
                 let mut mem = alloc(size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
                 mem[..size].copy_from_slice(code);
                 let info = fragment.as_ref().or(vertex.as_ref()).map(|i| (i.instructions, i.uniforms)).unwrap_or_default();
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied() })?;
+                let handle = self.insert(id, Bo { mem: Mem::Own(mem), size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied() })?;
                 debug(&format!(
                     "client {id}: shader BO {handle}: {} instructions, {} uniform(s), fragment shader {}, vertex shader {}",
                     info.0,
@@ -720,12 +866,20 @@ impl V3d21 {
                 need(id, "GET_CAP", p, 16)?;
                 self.client(id)?;
                 let value = match u64_at(p, 0) {
-                    // No PRIME and no sync objects: Mesa waits by seqno.
+                    // PRIME: import of vc4d's buffers, no export.
+                    uapi::CAP_PRIME => uapi::PRIME_CAP_IMPORT,
+                    // No sync objects: Mesa waits by seqno.
                     1..=uapi::CAP_SYNCOBJ_TIMELINE => 0u64,
                     n => return Err(refuse(id, "GET_CAP", format!("capability {n:#x}"), EINVAL)),
                 };
                 p[8..16].copy_from_slice(&value.to_le_bytes());
                 Ok(0)
+            }
+            // After an fd-passing call (on_sendfd): the handle of the BO it
+            // imported.
+            uapi::PRIME_FD_TO_HANDLE if p.is_empty() => {
+                let client = self.client(id)?;
+                client.prime_import.take().map(|h| h as usize).ok_or_else(|| refuse(id, "PRIME_FD_TO_HANDLE", "no fd imported", ENOENT))
             }
             _ => Err(refuse(id, "ioctl", format!("function {func:#x}"), ENOSYS)),
         }
@@ -894,7 +1048,15 @@ impl V3d21 {
                 debug(&format!("job {n}: checked, not run (no V3D)"));
                 stats(id, |st| st.checked += 1);
             }
-            Some(g) => match g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32)) {
+            Some(g) => match {
+                // Imported BOs are cached memory: V3D sees what the CPU
+                // wrote, and the CPU then reads what V3D wrote.
+                let imported: Vec<(usize, usize)> = own.iter().filter_map(|b| b.imported()).collect();
+                imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
+                let ran = g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32));
+                imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
+                ran
+            } {
                 Ok(times) => stats(id, |st| {
                     if st.jobs.len() < STATS_JOBS {
                         st.jobs.push(times);
@@ -912,6 +1074,29 @@ impl V3d21 {
         }
         p[uapi::SUBMIT_CL_SEQNO_AT..uapi::SUBMIT_CL_SEQNO_AT + 8].copy_from_slice(&n.to_le_bytes());
         Ok(0)
+    }
+
+    /// A client sent a PRIME fd of another driver (relibc's
+    /// PRIME_FD_TO_HANDLE when the fd is not v3d21d's): if it is a vc4d
+    /// buffer (check_prime_fd) in contiguous memory (import), it becomes a
+    /// BO and the answer is its handle; anything else answers EINVAL. The
+    /// fd is taken in any case, so a refused import leaves nothing behind.
+    fn on_sendfd(&mut self, socket: &Socket, req: &redox_scheme::SendFdRequest) -> Result<usize> {
+        let id = req.id();
+        if req.num_fds() != 1 {
+            return Err(refuse(id, "PRIME import", format!("{} fds", req.num_fds()), EINVAL));
+        }
+        let mut fds = [usize::MAX];
+        req.obtain_fd(socket, syscall::flag::FobtainFdFlags::empty(), &mut fds).map_err(|err| refuse(id, "PRIME import", format!("obtaining the fd: {err}"), err.errno))?;
+        let file = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(fds[0] as i32) };
+        self.client(id)?;
+        check_prime_fd(&file).map_err(|why| refuse(id, "PRIME import", why, EINVAL))?;
+        let imported = import(file).map_err(|why| refuse(id, "PRIME import", why, EINVAL))?;
+        let (bytes, physical) = (imported.bytes, imported.physical);
+        let handle = self.insert(id, Bo { mem: Mem::Imported(imported), size: bytes as u32, fragment: None, vertex: None })?;
+        debug(&format!("client {id}: PRIME import: BO {handle}, {bytes} bytes at {physical:#x}"));
+        self.client(id)?.prime_import = Some(handle);
+        Ok(handle as usize)
     }
 
     fn release(&mut self, id: usize) {
@@ -939,7 +1124,7 @@ impl SchemeSync for V3d21 {
             DEBUG.store(true, Ordering::Relaxed);
             say(&format!("{DEBUG_FILE} found: debug logging from now on"));
         }
-        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1 }));
+        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1, prime_import: None }));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
     }
 
@@ -1078,6 +1263,10 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
             RequestKind::OnClose { id } => {
                 scheme.release(id);
                 continue;
+            }
+            RequestKind::SendFd(req) => {
+                let result = scheme.on_sendfd(&socket, &req);
+                Response::new(result, req)
             }
             _ => continue,
         };
