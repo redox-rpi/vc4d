@@ -66,9 +66,12 @@
 //   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
 //     when POWOK comes
 //   --no-retry: no second power-up after a failed one. By default a failed
-//     power-up is tried again up to 3 times, POWUP open for 0.2, 1 and 2 s
-//     before each (Pi test 967: the first power-up after a cold boot gets
-//     no POWOK, the next call, a new process, gets it in 3 us)
+//     power-up is tried again once a second for up to --power-wait S
+//     (default 120) seconds, the watchdog fed in between. Pi test 969: on
+//     the 3B+ under the Broadcom firmware, no power-up gets POWOK before
+//     about 60 s after a cold boot (seen: fail at 51-59 s, pass at 59-63 s
+//     and later), whatever the firmware was asked; after that POWOK comes
+//     in 3 us.
 //
 // The first V3D accesses can hang the bus (a block without power or clock),
 // so v3d21probe arms the PM watchdog (Linux's bcm2835_wdt) for
@@ -78,6 +81,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -546,6 +550,7 @@ fn main() {
     let fw_settle = number("--fw-settle", 5);
     let hold = number("--hold", 0);
     let retry = !flag("--no-retry");
+    let power_wait = number("--power-wait", 120);
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
@@ -589,6 +594,7 @@ fn main() {
     }
 
     let pm = Regs::map(PM_PHYS, 0x1000, "pm");
+    say(&format!("uptime {}", uptime()));
     pm_dump(&pm, "at start");
     let before = read_v3d_power();
     say(&format!("firmware's V3D domain (v3d_power): {before}"));
@@ -621,24 +627,50 @@ fn main() {
     let mut grafx_done = false;
     if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
         say(&format!("V3D_IDENT0 {:#010x}: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
-        let gaps: &[u64] = if retry { &[200, 1000, 2000] } else { &[] };
+        let start = Instant::now();
         let mut attempt = 0;
         loop {
-            match grafx_power_on(&pm, &asb, hold) {
+            let result = grafx_power_on(&pm, &asb, hold);
+            QUIET.store(false, Ordering::Relaxed);
+            match result {
                 Ok(()) => {
                     grafx_done = true;
                     if attempt > 0 {
-                        say(&format!("GRAFX power on: worked on retry {attempt}"));
+                        say(&format!(
+                            "GRAFX power on: worked on retry {attempt}, {} ms after the first try, uptime {}",
+                            start.elapsed().as_millis(),
+                            uptime()
+                        ));
+                        pm_dump(&pm, "after the power on");
                     }
                     break;
                 }
                 Err(why) => {
-                    say(&format!("GRAFX power on: {why}"));
-                    pm_dump(&pm, "after the failed power on");
-                    let Some(&gap) = gaps.get(attempt) else { break };
+                    if attempt == 0 {
+                        say(&format!("GRAFX power on: {why} (uptime {})", uptime()));
+                        pm_dump(&pm, "after the failed power on");
+                    }
+                    // Only a missing POWOK is worth waiting for; a wrong
+                    // bridge (QEMU, another SoC) or MRDONE is not.
+                    let waits = why.starts_with("no POWOK");
+                    if !retry || !waits || start.elapsed() > Duration::from_secs(power_wait.into()) {
+                        say(&format!(
+                            "GRAFX power on: gave up after {attempt} retries, {} ms, uptime {}: {why}",
+                            start.elapsed().as_millis(),
+                            uptime()
+                        ));
+                        break;
+                    }
+                    if attempt == 0 {
+                        say(&format!("retrying once a second for up to {power_wait} s, quietly"));
+                    }
                     attempt += 1;
-                    say(&format!("retry {attempt} after {gap} ms with POWUP open"));
-                    thread::sleep(Duration::from_millis(gap));
+                    thread::sleep(Duration::from_secs(1));
+                    if watchdog {
+                        // bcm2835_wdt_ping()
+                        pm.write(PM_WDOG, PM_PASSWORD | ((WATCHDOG_SECS << 16) & PM_WDOG_TIME_SET));
+                    }
+                    QUIET.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -850,12 +882,38 @@ fn read_v3d_power() -> String {
     }
 }
 
+/// Set while a power-up is retried, so the retries do not flood the log.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+extern "C" {
+    fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+}
+
+/// Seconds since boot (CLOCK_MONOTONIC, 4 on Redox), for the log.
+fn uptime() -> String {
+    let mut t = Timespec { tv_sec: 0, tv_nsec: 0 };
+    match unsafe { clock_gettime(4, &mut t) } {
+        0 => format!("{}.{:03} s", t.tv_sec, t.tv_nsec / 1_000_000),
+        _ => "(no clock)".into(),
+    }
+}
+
 fn say(line: &str) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     println!("v3d21probe: {line}");
     let _ = std::io::stdout().flush();
 }
 
 fn fail(why: &str) -> ! {
+    QUIET.store(false, Ordering::Relaxed);
     say(&format!("FAIL: {why}"));
     std::process::exit(1);
 }
