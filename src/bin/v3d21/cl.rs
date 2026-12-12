@@ -37,7 +37,7 @@
 // count, the extended-record bit) are the client's. Every attribute array
 // is checked against the maximum index of each primitive drawn with it.
 
-use super::qpu::{Kind, ShaderInfo};
+use super::qpu::{Kind, NO_PARAM, ShaderInfo};
 
 // vc4_packet.h
 pub const NOP: u8 = 1;
@@ -182,6 +182,11 @@ pub struct GlShaderRec {
     pub fs_varyings: u8,
     pub fs_bo: u32,
     pub fs_uniforms: Vec<u32>,
+    /// The texture BO (index) of each texture sample of the shaders, as
+    /// Linux's uniform stream has them in front of each shader's uniforms.
+    pub fs_textures: Vec<u32>,
+    pub vs_textures: Vec<u32>,
+    pub cs_textures: Vec<u32>,
     pub vs_bo: u32,
     pub vs_uniforms: Vec<u32>,
     pub vs_attrs: u8,
@@ -304,6 +309,12 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
         }
         let shader = bo(rec.shader_bo).map_err(at)?;
         let info = shader.shader.ok_or_else(|| at(format!("BO {} did not pass the shader check", rec.shader_bo)))?;
+        if info.textures != 0 {
+            return Err(at(format!("the shader samples {} textures, NV shader records take none", info.textures)));
+        }
+        if info.threaded == (rec.flags & NV_REC_SINGLE_THREAD != 0) {
+            return Err(at(format!("flags {:#x}: the thread mode does not match the shader's", rec.flags)));
+        }
         if rec.uniforms.len() != info.uniforms as usize {
             return Err(at(format!("{} uniforms, the shader reads {}", rec.uniforms.len(), info.uniforms)));
         }
@@ -334,7 +345,7 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
         if rec.attrs.is_empty() || rec.attrs.len() > 8 {
             return Err(at(format!("{} attribute arrays, 1 to 8", rec.attrs.len())));
         }
-        let mut addr = |index: u32, kind: Kind, list: &[u32], what: &str| -> Result<(u32, u32), String> {
+        let mut addr = |index: u32, kind: Kind, list: &[u32], textures: &[u32], what: &str| -> Result<(u32, u32, bool), String> {
             let b = bo(index).map_err(at)?;
             let info = b.shader.ok_or_else(|| at(format!("{what} BO {index} did not pass the shader check")))?;
             if info.kind != kind {
@@ -343,13 +354,28 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
             if list.len() != info.uniforms as usize {
                 return Err(at(format!("{what}: {} uniforms, the shader reads {}", list.len(), info.uniforms)));
             }
+            if textures.len() != info.samples().len() {
+                return Err(at(format!("{what}: {} texture BOs, the shader samples {}", textures.len(), info.samples().len())));
+            }
             let unif_bus = layout.uniforms + 4 * uniforms.len() as u32;
+            let first = uniforms.len();
             uniforms.extend_from_slice(list);
-            Ok((b.bus, unif_bus))
+            // reloc_tex(): P0 gets the texture BO's address.
+            for (k, (sample, &tex)) in info.samples().iter().zip(textures).enumerate() {
+                let p = sample.params.map(|o| (o != NO_PARAM).then(|| list[o as usize]));
+                let t = bo(tex).map_err(at)?;
+                let p0 = texture_p0(t, p).map_err(|why| at(format!("{what}, texture sample {k} (BO index {tex}): {why}")))?;
+                uniforms[first + sample.params[0] as usize] = p0;
+            }
+            Ok((b.bus, unif_bus, info.threaded))
         };
-        let (fs, fs_unif) = addr(rec.fs_bo, Kind::Fragment, &rec.fs_uniforms, "fragment shader")?;
-        let (vs, vs_unif) = addr(rec.vs_bo, Kind::Vertex, &rec.vs_uniforms, "vertex shader")?;
-        let (cs, cs_unif) = addr(rec.cs_bo, Kind::Vertex, &rec.cs_uniforms, "coordinate shader")?;
+        let (fs, fs_unif, fs_threaded) = addr(rec.fs_bo, Kind::Fragment, &rec.fs_uniforms, &rec.fs_textures, "fragment shader")?;
+        let (vs, vs_unif, _) = addr(rec.vs_bo, Kind::Vertex, &rec.vs_uniforms, &rec.vs_textures, "vertex shader")?;
+        let (cs, cs_unif, _) = addr(rec.cs_bo, Kind::Vertex, &rec.cs_uniforms, &rec.cs_textures, "coordinate shader")?;
+        // Vertex and coordinate shaders are never threaded (qpu.rs).
+        if fs_threaded == (rec.flags & GL_REC_SINGLE_THREAD != 0) {
+            return Err(at(format!("flags {:#x}: the thread mode does not match the fragment shader's", rec.flags)));
+        }
         let all = (1u16 << rec.attrs.len()) - 1;
         let mut totals = [0u32; 2];
         for (n, select) in [rec.vs_attrs, rec.cs_attrs].into_iter().enumerate() {
@@ -595,19 +621,141 @@ pub fn render_surface(bits: u16, width: u32, height: u32) -> Result<u64, String>
     if bits & !(RENDER_CONFIG_FORMAT_MASK | RENDER_CONFIG_MEMORY_FORMAT_MASK) != 0 {
         return Err(format!("render config bits {bits:#x}: only format and memory format"));
     }
-    let (cpp, utile_w, utile_h) = match bits & RENDER_CONFIG_FORMAT_MASK {
-        RENDER_CONFIG_FORMAT_RGBA8888 => (4u64, 4u64, 4u64),
-        RENDER_CONFIG_FORMAT_BGR565 => (2, 8, 4),
+    let cpp = match bits & RENDER_CONFIG_FORMAT_MASK {
+        RENDER_CONFIG_FORMAT_RGBA8888 => 4,
+        RENDER_CONFIG_FORMAT_BGR565 => 2,
         f => return Err(format!("render format {}: RGBA8888 or BGR565", f >> 2)),
     };
-    let (w, h) = (u64::from(width), u64::from(height));
-    let (aligned_w, aligned_h) = match bits & RENDER_CONFIG_MEMORY_FORMAT_MASK {
-        RENDER_CONFIG_MEMORY_FORMAT_LINEAR => (w.next_multiple_of(utile_w), h),
-        RENDER_CONFIG_MEMORY_FORMAT_T => (w.next_multiple_of(utile_w * 8), h.next_multiple_of(utile_h * 8)),
-        RENDER_CONFIG_MEMORY_FORMAT_LT => (w.next_multiple_of(utile_w), h.next_multiple_of(utile_h)),
+    let tiling = match bits & RENDER_CONFIG_MEMORY_FORMAT_MASK {
+        RENDER_CONFIG_MEMORY_FORMAT_LINEAR => Tiling::Linear,
+        RENDER_CONFIG_MEMORY_FORMAT_T => Tiling::T,
+        RENDER_CONFIG_MEMORY_FORMAT_LT => Tiling::Lt,
         m => return Err(format!("memory format {}: linear, T or LT", m >> 6)),
     };
-    Ok(aligned_w * cpp * aligned_h)
+    Ok(surface_bytes(tiling, width, height, cpp))
+}
+
+/// How V3D lays out an image in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tiling {
+    Linear,
+    /// 4 KiB tiles of 8x8 microtiles.
+    T,
+    /// Microtiles only, for small images.
+    Lt,
+}
+
+/// A microtile's width and height for `cpp` bytes a pixel, as Linux's
+/// utile_width() and utile_height(): 64 bytes.
+fn utile(cpp: u32) -> (u32, u32) {
+    match cpp {
+        1 => (8, 8),
+        2 => (8, 4),
+        8 => (2, 4),
+        _ => (4, 4),
+    }
+}
+
+/// Linux's size_is_lt(): small images are LT instead of T.
+fn size_is_lt(width: u32, height: u32, cpp: u32) -> bool {
+    let (uw, uh) = utile(cpp);
+    width <= 4 * uw || height <= 4 * uh
+}
+
+/// The bytes an image covers, as Linux's vc4_check_tex_size().
+pub fn surface_bytes(tiling: Tiling, width: u32, height: u32, cpp: u32) -> u64 {
+    let (uw, uh) = utile(cpp);
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (uw, uh) = (u64::from(uw), u64::from(uh));
+    let (aligned_w, aligned_h) = match tiling {
+        Tiling::Linear => (w.next_multiple_of(uw), h),
+        Tiling::T => (w.next_multiple_of(uw * 8), h.next_multiple_of(uh * 8)),
+        Tiling::Lt => (w.next_multiple_of(uw), h.next_multiple_of(uh)),
+    };
+    aligned_w * u64::from(cpp) * aligned_h
+}
+
+// Texture parameters (vc4_packet.h).
+const TEX_P0_OFFSET_MASK: u32 = 0xffff_f000;
+const TEX_P0_CMMODE: u32 = 1 << 9;
+const TEX_P2_PTYPE_CUBE_MAP_STRIDE: u32 = 1;
+const TEX_P2_CMST_MASK: u32 = 0x3fff_f000;
+
+/// Linux's reloc_tex() for a texture sample with the parameters `p` (P2
+/// and P3 when the shader wrote them): checks that the texture, its mip
+/// levels (stored below the base level) and its cube map faces lie in the
+/// BO, and returns P0 with the BO's address added.
+pub fn texture_p0(tex: &Bo, p: [Option<u32>; 4]) -> Result<u32, String> {
+    let (p0, p1) = (p[0].unwrap_or(0), p[1].unwrap_or(0));
+    if tex.shader.is_some() {
+        return Err("the texture BO is a shader BO".into());
+    }
+    if tex.bus % 4096 != 0 {
+        return Err(format!("texture BO at {:#x}, not 4 KiB aligned", tex.bus));
+    }
+    let offset = p0 & TEX_P0_OFFSET_MASK;
+    let miplevels = p0 & 0xf;
+    let mut width = (p1 >> 8) & 0x7ff;
+    let mut height = (p1 >> 20) & 0x7ff;
+    if width == 0 {
+        width = 2048;
+    }
+    if height == 0 {
+        height = 2048;
+    }
+    let mut cube_stride = 0;
+    if p0 & TEX_P0_CMMODE != 0 {
+        for q in [p[2], p[3]].into_iter().flatten() {
+            if q >> 30 == TEX_P2_PTYPE_CUBE_MAP_STRIDE {
+                if cube_stride != 0 {
+                    return Err("cube map stride set twice".into());
+                }
+                cube_stride = q & TEX_P2_CMST_MASK;
+            }
+        }
+        if cube_stride == 0 {
+            return Err("cube map without a stride".into());
+        }
+    }
+    let kind = ((p0 >> 4) & 0xf) | ((p1 >> 31) << 4);
+    let cpp = match kind {
+        // RGBA8888, RGBX8888, RGBA32R
+        0 | 1 | 16 => 4,
+        // RGBA4444, RGBA5551, RGB565, LUMALPHA, S16F, S16
+        2 | 3 | 4 | 7 | 9 | 11 => 2,
+        // LUMINANCE, ALPHA, S8
+        5 | 6 | 10 => 1,
+        // ETC1: 64-bit blocks of 4x4 pixels
+        8 => {
+            width = width.div_ceil(4);
+            height = height.div_ceil(4);
+            8
+        }
+        _ => return Err(format!("texture type {kind} is not supported")),
+    };
+    let mut tiling = if kind == 16 {
+        Tiling::Linear
+    } else if size_is_lt(width, height, cpp) {
+        Tiling::Lt
+    } else {
+        Tiling::T
+    };
+    let base = surface_bytes(tiling, width, height, cpp);
+    let end = u64::from(offset) + u64::from(cube_stride) * 5 + base;
+    if end > u64::from(tex.size) {
+        return Err(format!("{width}x{height}, type {kind}, at offset {offset:#x}: ends at {end}, the BO has {} bytes", tex.size));
+    }
+    // Mip levels lie below the base level, from level 1 down.
+    let mut below = u64::from(offset);
+    for level in 1..=miplevels {
+        let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+        if tiling == Tiling::T && size_is_lt(w, h, cpp) {
+            tiling = Tiling::Lt;
+        }
+        let size = surface_bytes(tiling, w, h, cpp);
+        below = below.checked_sub(size).ok_or_else(|| format!("mip level {level} ({w}x{h}, {size} bytes) lies below the BO (base at offset {offset:#x})"))?;
+    }
+    Ok(tex.bus + p0)
 }
 
 /// The render control list for a job: clear to `colour`, then per tile
@@ -710,6 +858,9 @@ pub fn gl_triangle_rec(fs: u32, vs: u32, cs: u32, vertices: u32, colour: u32) ->
         fs_varyings: 0,
         fs_bo: fs,
         fs_uniforms: vec![colour],
+        fs_textures: vec![],
+        vs_textures: vec![],
+        cs_textures: vec![],
         vs_bo: vs,
         vs_uniforms: vec![],
         vs_attrs: 0b10,
@@ -811,6 +962,77 @@ mod tests {
     fn gl_run(bcl: &[u8], gl_recs: &[GlShaderRec], f: &GlFixture) -> Result<Validated, String> {
         let bos = gl_bos(f);
         validate(&BinJob { bcl, recs: &[], gl_recs, bos: &bos, width: 256, height: 256 }, &LAYOUT)
+    }
+
+    fn tex_bo(data: &[u8]) -> Bo<'_> {
+        Bo { bus: 0xc400_0000, size: data.len() as u32, data, shader: None }
+    }
+    const RGBA_64: u32 = 64 << 8 | 64 << 20;
+
+    #[test]
+    fn textures_as_linux_reloc_tex() {
+        let data = vec![0u8; 3 * 4096 + 64 * 64 * 4];
+        let t = tex_bo(&data);
+        // 64x64 RGBA8888 (T) at offset 0: P0 gets the BO's address.
+        assert_eq!(texture_p0(&t, [Some(0x0000_0000), Some(RGBA_64), None, None]), Ok(0xc400_0000));
+        // Low P0 bits (type, mip levels, flip) stay.
+        assert_eq!(texture_p0(&t, [Some(0x0000_3100), Some(RGBA_64), None, None]), Ok(0xc400_3100));
+        // Past the end of the BO.
+        assert!(texture_p0(&t, [Some(0x0000_4000), Some(RGBA_64), None, None]).is_err());
+        // Mip levels lie below the base: none at offset 0; level 1 (32x32,
+        // 4 KiB) and 2 (16x16 LT, 1 KiB) fit below 0x3000.
+        assert!(texture_p0(&t, [Some(0x0000_0001), Some(RGBA_64), None, None]).is_err());
+        assert!(texture_p0(&t, [Some(0x0000_3002), Some(RGBA_64), None, None]).is_ok());
+        assert!(texture_p0(&t, [Some(0x0000_1002), Some(RGBA_64), None, None]).is_err());
+        // Unsupported types (BW1 is 12) and cube maps without a stride.
+        assert!(texture_p0(&t, [Some(12 << 4), Some(RGBA_64), None, None]).is_err());
+        assert!(texture_p0(&t, [Some(1 << 9), Some(RGBA_64), None, None]).is_err());
+        // Six 16x16 faces 4 KiB apart: the last ends at 5 * 4096 + 1024.
+        let faces = vec![0u8; 5 * 4096 + 16 * 16 * 4];
+        let cube = 1 << 30 | 0x1000;
+        assert!(texture_p0(&tex_bo(&faces), [Some(1 << 9), Some(16 << 8 | 16 << 20), Some(cube), None]).is_ok());
+        assert!(texture_p0(&tex_bo(&faces[..faces.len() - 1]), [Some(1 << 9), Some(16 << 8 | 16 << 20), Some(cube), None]).is_err());
+        // A shader BO is no texture.
+        let shader = Bo { shader: qpu::validate(&qpu::bytes(&qpu::FLAT_COLOUR)).ok(), ..tex_bo(&data) };
+        assert!(texture_p0(&shader, [Some(0), Some(RGBA_64), None, None]).is_err());
+    }
+
+    #[test]
+    fn a_textured_gl_record_gets_the_texture_address() {
+        use qpu::{MUX_A, alu, nop};
+        let mut f = gl_fixture();
+        f.fs = qpu::bytes(&[
+            alu(qpu::SIG_NONE, qpu::W_TMU0_T, 0, MUX_A),
+            alu(qpu::SIG_NONE, qpu::W_TMU0_S, 0, MUX_A),
+            nop(qpu::SIG_LOAD_TMU0),
+            alu(qpu::SIG_NONE, qpu::W_TLB_COLOR_ALL, 0, MUX_A),
+            nop(qpu::SIG_PROG_END),
+            nop(qpu::SIG_NONE),
+            nop(qpu::SIG_NONE),
+        ]);
+        let data = vec![0u8; 64 * 64 * 4];
+        let mut bos = gl_bos(&f);
+        bos.push(tex_bo(&data));
+        let mut rec = gl_triangle_rec(0, 3, 4, 2, 0);
+        rec.fs_uniforms = vec![0, RGBA_64];
+        rec.fs_textures = vec![5];
+        let bcl = gl_triangle_bcl(256, 256, 1, 2, 2);
+        let run = |rec: &GlShaderRec| validate(&BinJob { bcl: &bcl, recs: &[], gl_recs: std::slice::from_ref(rec), bos: &bos, width: 256, height: 256 }, &LAYOUT);
+        let v = run(&rec).unwrap();
+        assert_eq!(&v.uniforms[..2], &[0xc400_0000, RGBA_64]);
+        // No texture BO, a texture too small, a threaded flag.
+        let mut none = gl_triangle_rec(0, 3, 4, 2, 0);
+        none.fs_uniforms = vec![0, RGBA_64];
+        assert!(run(&none).unwrap_err().contains("texture BOs"));
+        let mut big = gl_triangle_rec(0, 3, 4, 2, 0);
+        big.fs_uniforms = vec![0, 128 << 8 | 64 << 20];
+        big.fs_textures = vec![5];
+        assert!(run(&big).unwrap_err().contains("texture sample 0"));
+        let mut threaded = gl_triangle_rec(0, 3, 4, 2, 0);
+        threaded.fs_uniforms = vec![0, RGBA_64];
+        threaded.fs_textures = vec![5];
+        threaded.flags &= !GL_REC_SINGLE_THREAD;
+        assert!(run(&threaded).unwrap_err().contains("thread mode"));
     }
 
     #[test]

@@ -795,16 +795,15 @@ impl V3d21 {
         if cw.offset % 16 != 0 || fb_end > u64::from(fb.size) {
             return Err(bad(format!("colour write: {width}x{height} from offset {} ends at {fb_end}, BO {} has {} bytes", cw.offset, cw.hindex, fb.size)));
         }
-        let uniforms_of = |i: u32, kind: Kind| -> std::result::Result<u32, String> {
+        let shader_of = |i: u32, kind: Kind| -> std::result::Result<ShaderInfo, String> {
             let bo = own.get(i as usize).ok_or(format!("index {i} of {}", own.len()))?;
             match kind {
                 Kind::Fragment => bo.fragment,
                 Kind::Vertex => bo.vertex,
             }
-            .map(|info| info.uniforms)
             .ok_or(format!("did not pass the {kind:?} check"))
         };
-        let mut recs = uapi::gl_recs_from_streams(&states, &s.shader_rec, &s.uniforms, &uniforms_of).map_err(bad)?;
+        let mut recs = uapi::gl_recs_from_streams(&states, &s.shader_rec, &s.uniforms, &shader_of).map_err(bad)?;
         let mut bos: Vec<cl::Bo> = own
             .iter()
             .map(|b| cl::Bo { bus: b.bus(), size: b.size, data: &b.mem[..b.size as usize], shader: b.fragment.or(b.vertex) })
