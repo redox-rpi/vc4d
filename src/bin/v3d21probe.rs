@@ -8,6 +8,15 @@
 // comes later; the design is on redox-rpi#664.
 //
 // Translated from Linux v6.12:
+// - drivers/pmdomain/bcm/bcm2835-power.c: on the BCM2835 family mainline
+//   Linux powers V3D itself (BCM2835_POWER_DOMAIN_GRAFX_V3D):
+//   bcm2835_power_power_on() for PM_GRAFX (POWUP with a rising inrush
+//   current until POWOK, then ISPOW, MEMREP until MRDONE, ISFUNC) and
+//   bcm2835_asb_power_on() (V3D reset released, then the async bridges
+//   opened, master first). Pi test 960: the firmware's V3D domain reads
+//   "on" after SET_DOMAIN_STATE, but PM_GRAFX stays 0x1000 (PM_ENAB only)
+//   and V3D reads 0xdeadbeef; so v3d21probe asks the firmware first and,
+//   when V3D_IDENT0 is still wrong, does what bcm2835-power does.
 // - drivers/gpu/drm/vc4/vc4_v3d.c: vc4_v3d_bind() checks V3D_IDENT0
 //   against V3D_EXPECTED_IDENT0, vc4_v3d_init_hw() sets V3D_VPMBASE to 0.
 //   Power comes from the firmware's V3D domain (raspberrypi-power,
@@ -80,6 +89,26 @@ const PM_RSTC_WRCFG_CLR: u32 = 0xffff_ffcf;
 const PM_RSTC_WRCFG_FULL_RESET: u32 = 0x0000_0020;
 const PM_RSTC_RESET: u32 = 0x0000_0102;
 const PM_GRAFX: usize = 0x10c;
+// drivers/pmdomain/bcm/bcm2835-power.c: the GRAFX domain bits.
+const PM_ENAB: u32 = 1 << 12;
+const PM_INRUSH_SHIFT: u32 = 13;
+const PM_INRUSH_MASK: u32 = 3 << PM_INRUSH_SHIFT;
+const PM_V3DRSTN: u32 = 1 << 6;
+const PM_ISFUNC: u32 = 1 << 5;
+const PM_MRDONE: u32 = 1 << 4;
+const PM_MEMREP: u32 = 1 << 3;
+const PM_ISPOW: u32 = 1 << 2;
+const PM_POWOK: u32 = 1 << 1;
+const PM_POWUP: u32 = 1 << 0;
+// The async bridges in front of V3D (watchdog@7e100000 reg "asb",
+// 0x7e00a000).
+const ASB_PHYS: usize = 0x3f00_a000;
+const ASB_V3D_S_CTRL: usize = 0x08;
+const ASB_V3D_M_CTRL: usize = 0x0c;
+const ASB_AXI_BRDG_ID: usize = 0x20;
+const ASB_REQ_STOP: u32 = 1 << 0;
+const ASB_ACK: u32 = 1 << 1;
+const BCM2835_BRDG_ID: u32 = 0x6272_6467;
 const WATCHDOG_SECS: u32 = 10;
 
 // vc4_regs.h
@@ -566,6 +595,15 @@ fn main() {
         say(&format!("watchdog armed: {WATCHDOG_SECS} s, then a full SoC reset if v3d21probe hangs"));
     }
 
+    let asb = Regs::map(ASB_PHYS, 0x1000, "asb");
+    let mut grafx_done = false;
+    if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
+        say(&format!("V3D_IDENT0 {:#010x} after the firmware's domain: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
+        match grafx_power_on(&pm, &asb) {
+            Ok(()) => grafx_done = true,
+            Err(why) => say(&format!("GRAFX power on: {why}")),
+        }
+    }
     let i0 = v3d.show(V3D_IDENT0, "V3D_IDENT0");
     let i1 = v3d.show(V3D_IDENT1, "V3D_IDENT1");
     let i2 = v3d.show(V3D_IDENT2, "V3D_IDENT2");
@@ -612,6 +650,9 @@ fn main() {
         pm.write(PM_RSTC, PM_PASSWORD | PM_RSTC_RESET);
         say(&format!("watchdog stopped (PM_RSTC {:#x})", pm.read(PM_RSTC)));
     }
+    if off && grafx_done {
+        grafx_power_off(&pm, &asb);
+    }
     if off && powered {
         match fs::write(V3D_POWER, "off") {
             Ok(()) => say(&format!("v3d_power off: {}", read_v3d_power())),
@@ -619,6 +660,99 @@ fn main() {
         }
     }
     std::process::exit(if ok { 0 } else { 1 });
+}
+
+fn pm_read(pm: &Regs, reg: usize) -> u32 {
+    pm.read(reg) & 0x00ff_ffff
+}
+
+fn pm_write(pm: &Regs, reg: usize, value: u32) {
+    pm.write(reg, PM_PASSWORD | (value & 0x00ff_ffff));
+}
+
+/// Polls until `done` or `limit`; true if done.
+fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > limit {
+            return done();
+        }
+        thread::sleep(Duration::from_micros(10));
+    }
+    true
+}
+
+/// bcm2835_power_power_on(PM_GRAFX), then bcm2835_asb_power_on() for V3D.
+fn grafx_power_on(pm: &Regs, asb: &Regs) -> Result<(), String> {
+    let id = asb.show(ASB_AXI_BRDG_ID, "ASB_AXI_BRDG_ID");
+    if id != BCM2835_BRDG_ID {
+        return Err(format!("bridge id {id:#x}, not \"brdg\" ({BCM2835_BRDG_ID:#x}): wrong address"));
+    }
+    asb.show(ASB_V3D_M_CTRL, "ASB_V3D_M_CTRL");
+    asb.show(ASB_V3D_S_CTRL, "ASB_V3D_S_CTRL");
+    let g = pm_read(pm, PM_GRAFX);
+    say(&format!(
+        "PM_GRAFX {g:#x}: enab {}, powup {}, powok {}, ispow {}, mrdone {}, isfunc {}, V3D reset {}",
+        g & PM_ENAB != 0,
+        g & PM_POWUP != 0,
+        g & PM_POWOK != 0,
+        g & PM_ISPOW != 0,
+        g & PM_MRDONE != 0,
+        g & PM_ISFUNC != 0,
+        if g & PM_V3DRSTN != 0 { "released" } else { "asserted" }
+    ));
+    // "If it was already powered on by the fw, leave it that way."
+    if g & PM_POWUP == 0 {
+        let mut powok = false;
+        for inrush in 0..=3 {
+            let v = (pm_read(pm, PM_GRAFX) & !PM_INRUSH_MASK) | (inrush << PM_INRUSH_SHIFT) | PM_POWUP;
+            pm_write(pm, PM_GRAFX, v);
+            powok = poll(Duration::from_millis(1), || pm_read(pm, PM_GRAFX) & PM_POWOK != 0);
+            say(&format!("POWUP with inrush step {inrush}: PM_GRAFX {:#x}, power ok {powok}", pm_read(pm, PM_GRAFX)));
+            if powok {
+                break;
+            }
+        }
+        if !powok {
+            pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
+            return Err("no POWOK: power switches opened again".into());
+        }
+        // Electrical isolation off, memory repair, functional isolation off.
+        pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) | PM_ISPOW);
+        pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) | PM_MEMREP);
+        if !poll(Duration::from_millis(1), || pm_read(pm, PM_GRAFX) & PM_MRDONE != 0) {
+            let g = pm_read(pm, PM_GRAFX);
+            pm_write(pm, PM_GRAFX, g & !(PM_ISPOW | PM_POWUP));
+            return Err(format!("no MRDONE ({g:#x}): isolation and power switches back"));
+        }
+        pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) | PM_ISFUNC);
+        say(&format!("GRAFX powered: PM_GRAFX {:#x}", pm_read(pm, PM_GRAFX)));
+    }
+    // bcm2835_asb_power_on(): the reset, then the bridges, master first.
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) | PM_V3DRSTN);
+    thread::sleep(Duration::from_micros(10));
+    for (reg, name) in [(ASB_V3D_M_CTRL, "master"), (ASB_V3D_S_CTRL, "slave")] {
+        asb.write(reg, PM_PASSWORD | (asb.read(reg) & !ASB_REQ_STOP & 0x00ff_ffff));
+        if !poll(Duration::from_millis(1), || asb.read(reg) & ASB_ACK == 0) {
+            return Err(format!("ASB {name} bridge: no ack ({:#x})", asb.read(reg)));
+        }
+        say(&format!("ASB {name} bridge open: {:#x}", asb.read(reg)));
+    }
+    say(&format!("V3D reset released: PM_GRAFX {:#x}", pm_read(pm, PM_GRAFX)));
+    Ok(())
+}
+
+/// bcm2835_asb_power_off() and bcm2835_power_power_off() for V3D.
+fn grafx_power_off(pm: &Regs, asb: &Regs) {
+    for reg in [ASB_V3D_S_CTRL, ASB_V3D_M_CTRL] {
+        asb.write(reg, PM_PASSWORD | ((asb.read(reg) | ASB_REQ_STOP) & 0x00ff_ffff));
+        poll(Duration::from_millis(1), || asb.read(reg) & ASB_ACK != 0);
+    }
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_V3DRSTN);
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_ISFUNC);
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_ISPOW);
+    pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
+    say(&format!("GRAFX off again: bridges closed, reset asserted, PM_GRAFX {:#x}", pm_read(pm, PM_GRAFX)));
 }
 
 fn read_v3d_power() -> String {
