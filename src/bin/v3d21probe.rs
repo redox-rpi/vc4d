@@ -39,7 +39,8 @@
 // daemon: it checks the job, fills in the addresses and submits it.
 //
 // v3d21probe [--clear | --triangle] [--width W] [--height H]
-//            [--colour 0xAABBGGRR] [--off] [--no-watchdog]
+//            [--colour 0xAABBGGRR] [--off] [--no-watchdog] [--no-firmware]
+//            [--fw-settle MS] [--hold MS]
 //   --clear: the render job, a W x H (default 256 x 256) RGBA8888 linear
 //     BO cleared to the colour (default 0xff336699); PASS if every pixel
 //     holds the colour and the render frame count went up by one
@@ -51,8 +52,13 @@
 //     cases
 //   --check-only: only the checker's own cases (the good triangle job and
 //     the bad ones) and the shader check, without touching V3D (QEMU)
-//   --off: V3D power off again afterwards, if v3d21probe switched it on
+//   --off: V3D power off afterwards (GRAFX, then the firmware's domain),
+//     whoever switched it on
 //   --no-watchdog: do not arm the SoC watchdog around the V3D accesses
+//   --no-firmware: do not ask the firmware for its V3D domain, only GRAFX
+//   --fw-settle MS: wait after the firmware's domain (default 5)
+//   --hold MS: after a ramp without POWOK, hold POWUP up to MS and log
+//     when POWOK comes
 //
 // The first V3D accesses can hang the bus (a block without power or clock),
 // so v3d21probe arms the PM watchdog (Linux's bcm2835_wdt) for
@@ -524,6 +530,12 @@ fn main() {
     let width = number("--width", 256);
     let height = number("--height", 256);
     let colour = number("--colour", 0xff33_6699);
+    // Diagnostics for Pi test 965 (no POWOK on the first call after boot,
+    // POWOK in 3 us on the next call): skip the firmware's domain, wait
+    // longer after it, or hold POWUP after a failed ramp.
+    let no_firmware = flag("--no-firmware");
+    let fw_settle = number("--fw-settle", 5);
+    let hold = number("--hold", 0);
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         fail("--width and --height: 1 to 2048");
     }
@@ -567,21 +579,22 @@ fn main() {
     }
 
     let pm = Regs::map(PM_PHYS, 0x1000, "pm");
-    pm.show(PM_GRAFX, "PM_GRAFX");
+    pm_dump(&pm, "at start");
     let before = read_v3d_power();
     say(&format!("v3d_power: {before}"));
     let mut powered = false;
     match before.as_str() {
         "on" => {}
+        "off" if no_firmware => say("--no-firmware: not asking the firmware for V3D power"),
         "off" => {
-            say(&format!("asking the firmware for V3D power ({V3D_POWER} = on)"));
+            say(&format!("asking the firmware for V3D power ({V3D_POWER} = on), then {fw_settle} ms"));
             if let Err(err) = fs::write(V3D_POWER, "on") {
                 fail(&format!("{V3D_POWER}: {err}"));
             }
             powered = true;
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(fw_settle.into()));
             say(&format!("v3d_power now: {}", read_v3d_power()));
-            pm.show(PM_GRAFX, "PM_GRAFX");
+            pm_dump(&pm, "after the firmware");
         }
         _ => fail(&format!("{V3D_POWER}: {before} (rpi-firmwared without v3d_power for the BCM2837?)")),
     }
@@ -599,9 +612,12 @@ fn main() {
     let mut grafx_done = false;
     if v3d.read(V3D_IDENT0) != V3D_EXPECTED_IDENT0 {
         say(&format!("V3D_IDENT0 {:#010x} after the firmware's domain: powering GRAFX as Linux's bcm2835-power", v3d.read(V3D_IDENT0)));
-        match grafx_power_on(&pm, &asb) {
+        match grafx_power_on(&pm, &asb, hold) {
             Ok(()) => grafx_done = true,
-            Err(why) => say(&format!("GRAFX power on: {why}")),
+            Err(why) => {
+                say(&format!("GRAFX power on: {why}"));
+                pm_dump(&pm, "after the failed power on");
+            }
         }
     }
     let i0 = v3d.show(V3D_IDENT0, "V3D_IDENT0");
@@ -650,10 +666,13 @@ fn main() {
         pm.write(PM_RSTC, PM_PASSWORD | PM_RSTC_RESET);
         say(&format!("watchdog stopped (PM_RSTC {:#x})", pm.read(PM_RSTC)));
     }
-    if off && grafx_done {
+    let _ = grafx_done;
+    // --off powers V3D down whatever switched it on (Pi test 965: a call
+    // that found V3D on left it on).
+    if off && pm_read(&pm, PM_GRAFX) & PM_POWUP != 0 {
         grafx_power_off(&pm, &asb);
     }
-    if off && powered {
+    if off && (powered || read_v3d_power() == "on") {
         match fs::write(V3D_POWER, "off") {
             Ok(()) => say(&format!("v3d_power off: {}", read_v3d_power())),
             Err(err) => say(&format!("v3d_power off: {err}")),
@@ -683,7 +702,14 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// bcm2835_power_power_on(PM_GRAFX), then bcm2835_asb_power_on() for V3D.
-fn grafx_power_on(pm: &Regs, asb: &Regs) -> Result<(), String> {
+/// PM power registers around GRAFX (bcm2835-power.c names).
+fn pm_dump(pm: &Regs, when: &str) {
+    let regs = [(0x100, "GNRIC"), (0x104, "AUDIO"), (0x108, "IMAGE"), (0x10c, "GRAFX"), (0x110, "PROC")];
+    let text: Vec<String> = regs.iter().map(|(off, name)| format!("{name} {:#x}", pm_read(pm, *off))).collect();
+    say(&format!("PM {when}: {}", text.join(", ")));
+}
+
+fn grafx_power_on(pm: &Regs, asb: &Regs, hold: u32) -> Result<(), String> {
     let id = asb.show(ASB_AXI_BRDG_ID, "ASB_AXI_BRDG_ID");
     if id != BCM2835_BRDG_ID {
         return Err(format!("bridge id {id:#x}, not \"brdg\" ({BCM2835_BRDG_ID:#x}): wrong address"));
@@ -725,6 +751,16 @@ fn grafx_power_on(pm: &Regs, asb: &Regs) -> Result<(), String> {
             }
             pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
             thread::sleep(Duration::from_millis(10));
+        }
+        if !powok && hold > 0 {
+            pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) | (3 << PM_INRUSH_SHIFT) | PM_POWUP);
+            let start = Instant::now();
+            powok = poll(Duration::from_millis(hold.into()), || pm_read(pm, PM_GRAFX) & PM_POWOK != 0);
+            say(&format!(
+                "--hold {hold} ms: PM_GRAFX {:#x}, power ok {powok} after {} us",
+                pm_read(pm, PM_GRAFX),
+                start.elapsed().as_micros()
+            ));
         }
         if !powok {
             pm_write(pm, PM_GRAFX, pm_read(pm, PM_GRAFX) & !PM_POWUP);
