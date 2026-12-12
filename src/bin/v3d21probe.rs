@@ -403,16 +403,18 @@ fn alloc_test() {
             }
         }
         let after = used_kib();
-        // Other processes allocate and free meanwhile (QEMU: a few MB either
-        // way). A leak of the run or its tail in every round would add at
-        // least 50 x 160 KiB, so allow up to 8 MiB more, any amount less.
-        let same = matches!((before, after), (Some(b), Some(a)) if a <= b + 8 * 1024);
+        // Other processes allocate and free meanwhile (QEMU: up to +6.9 MB
+        // and -28 MB over 50 rounds). Freeing returns whole aligned pieces,
+        // so the smallest real leak here is one 256-page tail piece of the
+        // 33 MiB run per round, 50 MiB in all; a whole run, block or tail
+        // more. Allow up to 24 MiB more, any amount less.
+        let same = matches!((before, after), (Some(b), Some(a)) if a <= b + 24 * 1024);
         rounds_ok &= ok == 50 && same;
         say(&format!(
             "alloc: 50 rounds of {name}: {ok} OK, kernel MemUsed {} kB before, {} kB after{}",
             before.map_or("?".into(), |v| v.to_string()),
             after.map_or("?".into(), |v| v.to_string()),
-            if same { "" } else { " (more than 8 MiB up: leak?)" }
+            if same { "" } else { " (more than 24 MiB up: leak?)" }
         ));
     }
     let all = sizes_ok == sizes.len() && mixed_ok == 2 && rounds_ok;
