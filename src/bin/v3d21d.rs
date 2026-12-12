@@ -32,12 +32,15 @@
 //   domain off and on, as Linux's vc4_reset()) and answers EIO.
 //
 // Jobs run one at a time and to the end inside SUBMIT_CL, so WAIT_SEQNO
-// and WAIT_BO never wait. Each job logs the V3D clock (CM_V3DCTL,
-// CM_V3DDIV, the firmware's V3D and core clock), V3D_ERRSTAT with its bits
-// named before the job, after bin and after render, and how long bin and
-// render took: polls every 100 us, and the longest gap between two polls,
-// so a slow job shows whether V3D or the scheduler was slow. ERRSTAT is
-// logged, never a reason to fail a job (bit 8 VPMEFNA, Pi test 976).
+// and WAIT_BO never wait. The daemon waits for the end of the bin and the
+// render job on the V3D interrupt (FLDONE, FRDONE; vc4_irq.c) from
+// /scheme/irq, with a 5 ms timer in case one is lost; without an
+// interrupt it spins on the frame counters (step 3c: a sleep lasts a
+// scheduler tick, about 10 ms, Pi test 982). Each job logs the V3D clock
+// (CM_V3DCTL, CM_V3DDIV, the firmware's V3D and core clock), V3D_ERRSTAT
+// with its bits named before the job, after bin and after render, and how
+// long bin and render took with what woke the daemon. ERRSTAT is logged,
+// never a reason to fail a job (bit 8 VPMEFNA, Pi test 976).
 //
 // If V3D does not power up (QEMU has none), v3d21d serves the scheme
 // anyway with jobs checked but never run, and GET_PARAM V3D_IDENT0
@@ -47,13 +50,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::process;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use common::dma::Dma;
+use event::{EventQueue, user_data};
 use redox_scheme::scheme::{SchemeState, SchemeSync};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
 use scheme_utils::{FpathWriter, HandleMap};
@@ -88,6 +93,88 @@ const MAX_SHADER: usize = 4096 * 8;
 const JOB_TIMEOUT: Duration = Duration::from_secs(1);
 /// Tile allocation memory for the binner's further blocks, per job.
 const BIN_OVERFLOW: u32 = 256 * 1024;
+
+// vc4_regs.h: the interrupt status (write 1 to clear), enable and disable.
+const V3D_INTENA: usize = 0x034;
+const V3D_INTDIS: usize = 0x038;
+const V3D_INT_FLDONE: u32 = 1 << 1;
+const V3D_INT_FRDONE: u32 = 1 << 0;
+/// The interrupts the daemon waits on. OUTOMEM stays off: the tile
+/// allocation memory is sized for the job.
+const V3D_DONE_IRQS: u32 = V3D_INT_FLDONE | V3D_INT_FRDONE;
+/// All four V3D interrupt sources (SPILLUSE, OUTOMEM, FLDONE, FRDONE).
+const V3D_ALL_IRQS: u32 = 0xf;
+/// The fallback timer while waiting on the interrupt.
+const IRQ_FALLBACK: Duration = Duration::from_millis(5);
+/// bcm283x.dtsi: the v3d node's interrupt on the ARM interrupt
+/// controller (bank 1, line 10), if the devicetree has no v3d node.
+const V3D_IRQ_DEFAULT: [u32; 2] = [1, 10];
+
+user_data! {
+    enum Source {
+        Irq,
+        Time,
+    }
+}
+
+/// /scheme/irq/phandle-P/1,10 for the v3d node: its `interrupts`, the
+/// controller from the first `interrupt-parent` of the node, /soc or the
+/// root (as dwc2d finds the USB interrupt).
+fn irq_path(fdt: &fdt::Fdt) -> Option<String> {
+    let cells = |raw: &[u8]| -> Vec<u32> { raw.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect() };
+    let node = fdt.find_compatible(&["brcm,bcm2835-v3d", "brcm,vc4-v3d"]);
+    let parent = [node, fdt.find_node("/soc"), fdt.find_node("/")]
+        .into_iter()
+        .flatten()
+        .find_map(|n| cells(n.property("interrupt-parent")?.value).first().copied())?;
+    let intc = fdt.find_phandle(parent)?;
+    let count = *cells(intc.property("#interrupt-cells")?.value).first()? as usize;
+    let spec = node.and_then(|n| n.property("interrupts")).map(|p| cells(p.value)).unwrap_or_else(|| V3D_IRQ_DEFAULT.to_vec());
+    let spec: Vec<String> = spec.get(..count)?.iter().map(u32::to_string).collect();
+    Some(format!("/scheme/irq/phandle-{parent}/{}", spec.join(",")))
+}
+
+/// The V3D interrupt and the fallback timer, on one event queue.
+struct Irq {
+    path: String,
+    file: File,
+    timer: File,
+    queue: EventQueue<Source>,
+    /// A fallback timeout is pending (one write to /scheme/time each).
+    armed: bool,
+}
+
+impl Irq {
+    fn open(path: String) -> std::result::Result<Irq, String> {
+        let file = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|err| format!("{path}: {err}"))?;
+        let timer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(syscall::O_NONBLOCK as i32)
+            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+            .map_err(|err| format!("/scheme/time: {err}"))?;
+        let queue = EventQueue::<Source>::new().map_err(|err| format!("event queue: {err}"))?;
+        queue.subscribe(file.as_raw_fd() as usize, Source::Irq, event::EventFlags::READ).map_err(|err| format!("event queue: {err}"))?;
+        queue.subscribe(timer.as_raw_fd() as usize, Source::Time, event::EventFlags::READ).map_err(|err| format!("event queue: {err}"))?;
+        Ok(Irq { path, file, timer, queue, armed: false })
+    }
+
+    /// The fallback timer fires `after` from now, unless one is pending.
+    fn arm(&mut self, after: Duration) {
+        if self.armed {
+            return;
+        }
+        self.armed = true;
+        let mut time = syscall::TimeSpec::default();
+        if self.timer.read(&mut time).is_err() {
+            return;
+        }
+        let nsec = time.tv_nsec as u64 + u64::from(after.subsec_nanos());
+        time.tv_sec += after.as_secs() as i64 + (nsec / 1_000_000_000) as i64;
+        time.tv_nsec = (nsec % 1_000_000_000) as i32;
+        let _ = self.timer.write(&time);
+    }
+}
 
 struct Bo {
     mem: Dma<[u8]>,
@@ -126,13 +213,20 @@ enum Handle {
 /// How long V3D took for one half of a job.
 struct Waited {
     time: Duration,
-    polls: u32,
-    longest_gap: Duration,
+    /// Wakeups by the interrupt and by the fallback timer.
+    irqs: u32,
+    timers: u32,
+    /// Looks at the frame counter without an interrupt.
+    spins: u32,
 }
 
 impl Display for Waited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} us ({} polls, longest gap {} us)", self.time.as_micros(), self.polls, self.longest_gap.as_micros())
+        if self.spins > 0 {
+            write!(f, "{} us (spin, {} looks)", self.time.as_micros(), self.spins)
+        } else {
+            write!(f, "{} us ({} interrupt, {} timer wakeups)", self.time.as_micros(), self.irqs, self.timers)
+        }
     }
 }
 
@@ -141,9 +235,36 @@ struct Gpu {
     asb: Regs,
     cm: Regs,
     v3d: Regs,
+    /// None: no interrupt; waits spin.
+    irq: Option<Irq>,
 }
 
 impl Gpu {
+    /// vc4_irq_postinstall(): stale status cleared, FLDONE and FRDONE on,
+    /// the rest off. With no interrupt, all off.
+    fn irq_enable(&self) {
+        self.v3d.write(V3D_INTDIS, V3D_ALL_IRQS);
+        self.v3d.write(V3D_INTCTL, V3D_ALL_IRQS);
+        if self.irq.is_some() {
+            self.v3d.write(V3D_INTENA, V3D_DONE_IRQS);
+        }
+    }
+
+    /// vc4_irq(): takes the interrupt token, clears the status in V3D (the
+    /// line is level triggered), then lets the controller deliver the next
+    /// one. Returns whether an interrupt was pending.
+    fn ack(&mut self) -> bool {
+        let Some(irq) = self.irq.as_mut() else { return false };
+        let mut token = [0u8; 8];
+        if !matches!(irq.file.read(&mut token), Ok(8)) {
+            return false;
+        }
+        let status = self.v3d.read(V3D_INTCTL) & V3D_DONE_IRQS;
+        self.v3d.write(V3D_INTCTL, status);
+        let _ = irq.file.write(&token);
+        true
+    }
+
     /// Powers V3D up if V3D_IDENT0 does not answer, under the SoC
     /// watchdog (a hung bus access resets the Pi), with the V3D clock on
     /// the crystal during the power-up (vc4d#51); then
@@ -210,57 +331,88 @@ impl Gpu {
         )
     }
 
-    /// Waits until the frame counter `reg` leaves `from`.
-    fn wait(&self, reg: usize, from: u32) -> Option<Waited> {
+    /// Waits until the frame counter `reg` leaves `from`: on the
+    /// interrupt with the fallback timer, or spinning without one.
+    fn wait(&mut self, reg: usize, from: u32) -> Option<Waited> {
         let start = Instant::now();
-        let (mut last, mut polls, mut longest_gap) = (start, 0, Duration::ZERO);
+        let mut w = Waited { time: Duration::ZERO, irqs: 0, timers: 0, spins: 0 };
         loop {
-            let now = Instant::now();
-            longest_gap = longest_gap.max(now - last);
-            last = now;
-            polls += 1;
             if self.v3d.read(reg) & 0xff != from {
-                return Some(Waited { time: start.elapsed(), polls, longest_gap });
+                w.time = start.elapsed();
+                return Some(w);
             }
             if start.elapsed() > JOB_TIMEOUT {
                 return None;
             }
-            thread::sleep(Duration::from_micros(100));
+            let Some(irq) = self.irq.as_mut() else {
+                w.spins += 1;
+                std::hint::spin_loop();
+                continue;
+            };
+            irq.arm(IRQ_FALLBACK);
+            let woke = irq.queue.next();
+            match woke {
+                Some(Ok(event)) => match event.user_data {
+                    Source::Irq => {
+                        w.irqs += 1;
+                        self.ack();
+                    }
+                    Source::Time => {
+                        irq.armed = false;
+                        let mut time = syscall::TimeSpec::default();
+                        let _ = irq.timer.read(&mut time);
+                        w.timers += 1;
+                    }
+                },
+                Some(Err(err)) if err.is_interrupt() => {}
+                Some(Err(err)) => {
+                    say(&format!("interrupt: event queue failed ({err}): spinning from now on"));
+                    self.irq = None;
+                    self.irq_enable();
+                }
+                None => {
+                    say("interrupt: event queue ended: spinning from now on");
+                    self.irq = None;
+                    self.irq_enable();
+                }
+            }
         }
     }
 
-    /// vc4_flush_caches(), the bin job on thread 0 and, once it flushed,
-    /// the render job on thread 1 (polled instead of the FLDONE and FRDONE
-    /// interrupts). Err after a timeout.
-    fn run(&self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<(), String> {
-        let v3d = &self.v3d;
+    /// vc4_flush_caches(), the bin job on thread 0 and, once it flushed
+    /// (FLDONE), the render job on thread 1 (FRDONE). Err after a timeout.
+    fn run(&mut self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<(), String> {
         let clock = self.clock();
-        v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
-        v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
-        let before = errstat(v3d.read(V3D_ERRSTAT));
-        let (bfc, rfc) = (v3d.read(V3D_BFC) & 0xff, v3d.read(V3D_RFC) & 0xff);
-        v3d.write(V3D_CT0CA, bcl.0);
-        v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
+        self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
+        self.v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
+        // Status left from an earlier job would end the wait at once.
+        self.v3d.write(V3D_INTCTL, V3D_DONE_IRQS);
+        let before = errstat(self.v3d.read(V3D_ERRSTAT));
+        let (bfc, rfc) = (self.v3d.read(V3D_BFC) & 0xff, self.v3d.read(V3D_RFC) & 0xff);
+        self.v3d.write(V3D_CT0CA, bcl.0);
+        self.v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
         let Some(bin) = self.wait(V3D_BFC, bfc) else {
             return Err(format!("the bin job did not flush within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
         };
-        let after_bin = errstat(v3d.read(V3D_ERRSTAT));
-        v3d.write(V3D_CT1CA, rcl.0);
-        v3d.write(V3D_CT1EA, rcl.0 + rcl.1);
+        let after_bin = errstat(self.v3d.read(V3D_ERRSTAT));
+        self.v3d.write(V3D_CT1CA, rcl.0);
+        self.v3d.write(V3D_CT1EA, rcl.0 + rcl.1);
         let Some(render) = self.wait(V3D_RFC, rfc) else {
             return Err(format!("the render job did not end within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
         };
         say(&format!(
             "job {job}: bin {bin}, render {render}; ERRSTAT before {before}, after bin {after_bin}, after render {}; clock: {clock}",
-            errstat(v3d.read(V3D_ERRSTAT))
+            errstat(self.v3d.read(V3D_ERRSTAT))
         ));
         Ok(())
     }
 
-    /// vc4_reset(): GRAFX off and on again.
+    /// vc4_reset(): GRAFX off and on again, then the interrupts.
     fn reset(&self) -> std::result::Result<(), String> {
         grafx_power_off(&self.pm, &self.asb);
-        self.power_up()
+        self.power_up()?;
+        self.irq_enable();
+        Ok(())
     }
 }
 
@@ -621,9 +773,28 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
         asb: Regs::map(ASB_PHYS, 0x1000, "asb"),
         cm: Regs::map(CM_PHYS, 0x1000, "cm"),
         v3d: Regs::map(V3D_PHYS, 0x1000, "v3d"),
+        irq: None,
     };
+    let mut gpu = gpu;
     let (gpu, idents) = match gpu.power_up() {
         Ok(()) => {
+            gpu.irq = match fdt::Fdt::new(&dtb).ok().as_ref().and_then(irq_path) {
+                Some(path) => match Irq::open(path) {
+                    Ok(irq) => {
+                        say(&format!("interrupt: {}", irq.path));
+                        Some(irq)
+                    }
+                    Err(err) => {
+                        say(&format!("interrupt: {err}: spinning"));
+                        None
+                    }
+                },
+                None => {
+                    say("interrupt: none in the devicetree: spinning");
+                    None
+                }
+            };
+            gpu.irq_enable();
             let idents = [V3D_IDENT0, V3D_IDENT1, V3D_IDENT2].map(|r| gpu.v3d.read(r));
             say(&format!(
                 "V3D powered up (uptime {}): IDENT0..2 {:#010x} {:#010x} {:#010x}, ERRSTAT {}, clock: {}",
