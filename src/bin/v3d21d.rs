@@ -1095,11 +1095,16 @@ impl V3d21 {
         req.obtain_fd(socket, syscall::flag::FobtainFdFlags::empty(), &mut fds).map_err(|err| refuse(id, "PRIME import", format!("obtaining the fd: {err}"), err.errno))?;
         let file = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(fds[0] as i32) };
         self.client(id)?;
-        check_prime_fd(&file).map_err(|why| refuse(id, "PRIME import", why, EINVAL))?;
-        let imported = import(file).map_err(|why| refuse(id, "PRIME import", why, EINVAL))?;
+        // Rare and the reason matters: logged also without debug mode.
+        let refused = |why: String| {
+            say(&format!("client {id}: PRIME import refused: {why}"));
+            refuse(id, "PRIME import", why, EINVAL)
+        };
+        check_prime_fd(&file).map_err(refused)?;
+        let imported = import(file).map_err(refused)?;
         let (bytes, physical) = (imported.bytes, imported.physical);
         let handle = self.insert(id, Bo { mem: Mem::Imported(imported), size: bytes as u32, fragment: None, vertex: None })?;
-        debug(&format!("client {id}: PRIME import: BO {handle}, {bytes} bytes at {physical:#x}"));
+        say(&format!("client {id}: PRIME import: BO {handle}, {bytes} bytes at {physical:#x}"));
         self.client(id)?.prime_import = Some(handle);
         Ok(handle as usize)
     }

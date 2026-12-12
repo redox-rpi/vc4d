@@ -625,6 +625,11 @@ impl Vc4Buffer {
         match Dma::<[u32]>::zeroed_slice(width * height) {
             Ok(dma) => {
                 let mut dma = unsafe { dma.assume_init() };
+                // Screen-sized buffers only: where they lie, to compare with
+                // what an importer (v3d21d, redox-rpi#1113) finds.
+                if width * height * 4 >= 1 << 20 {
+                    println!("vc4d: dumb buffer {width}x{height} in contiguous memory at {:#x}", dma.physical());
+                }
                 let ptr = NonNull::from(&mut *dma);
                 Vc4Buffer { width, height, ptr, dma: Some(dma) }
             }
