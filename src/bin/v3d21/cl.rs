@@ -823,6 +823,24 @@ pub struct RenderSetup {
     /// without INCREASING_X or _Y).
     pub decreasing_x: bool,
     pub decreasing_y: bool,
+    /// The tiles to render, (min x, min y, max x, max y) as the submit's
+    /// min_x_tile..max_y_tile, checked by render_tiles(); None: all.
+    pub tiles: Option<(u8, u8, u8, u8)>,
+}
+
+/// The submit's tile range, as vc4_get_rcl(): min no more than max, and,
+/// stricter than Linux (which checks only jobs with a bin list against the
+/// bin configuration), every tile inside the `width` x `height` frame, so
+/// no store reaches past a surface checked for that size.
+pub fn render_tiles(width: u32, height: u32, min_x: u8, min_y: u8, max_x: u8, max_y: u8) -> Result<(u8, u8, u8, u8), String> {
+    let (cols, rows) = tiles(width, height);
+    if min_x > max_x || min_y > max_y {
+        return Err(format!("tile range ({min_x},{min_y})-({max_x},{max_y})"));
+    }
+    if u32::from(max_x) >= cols || u32::from(max_y) >= rows {
+        return Err(format!("tile ({max_x},{max_y}) outside {width}x{height} ({cols}x{rows} tiles)"));
+    }
+    Ok((min_x, min_y, max_x, max_y))
 }
 
 /// The render control list, as Linux's vc4_create_rcl_bo() and
@@ -844,11 +862,13 @@ pub fn rcl(r: &RenderSetup) -> Vec<u8> {
         .u16(r.height as u16)
         .u16(r.color_write.map_or(0, |c| c.bits));
     let (cols, rows) = tiles(r.width, r.height);
-    for yi in 0..rows {
-        let y = if r.decreasing_y { rows - 1 - yi } else { yi };
-        for xi in 0..cols {
-            let x = if r.decreasing_x { cols - 1 - xi } else { xi };
-            let last = yi == rows - 1 && xi == cols - 1;
+    let (x0, y0, x1, y1) = r.tiles.map_or((0, 0, cols - 1, rows - 1), |(a, b, c, d)| (u32::from(a), u32::from(b), u32::from(c), u32::from(d)));
+    let (xtiles, ytiles) = (x1 - x0 + 1, y1 - y0 + 1);
+    for yi in 0..ytiles {
+        let y = if r.decreasing_y { y1 - yi } else { y0 + yi };
+        for xi in 0..xtiles {
+            let x = if r.decreasing_x { x1 - xi } else { x0 + xi };
+            let last = yi == ytiles - 1 && xi == xtiles - 1;
             let coords = |cl: &mut Cl| {
                 cl.u8(TILE_COORDINATES).u8(x as u8).u8(y as u8);
             };
@@ -898,6 +918,7 @@ pub fn render_list(fb: u32, bits: u16, width: u32, height: u32, colour: u32, til
         zs_read: None,
         zs_write: None,
         clear: Some(([colour; 2], 0, 0)),
+        tiles: None,
         tile_alloc,
         decreasing_x: false,
         decreasing_y: false,
@@ -1112,6 +1133,7 @@ mod tests {
             tile_alloc: Some(0xc500_0000),
             decreasing_x: false,
             decreasing_y: false,
+            tiles: None,
         };
         let r = rcl(&setup);
         // Clear (14), None store (3 + 7), config (11), then per tile:
@@ -1138,6 +1160,28 @@ mod tests {
         // Decreasing X: the first tile is the rightmost.
         let back = rcl(&RenderSetup { decreasing_x: true, clear: None, zs_write: None, tile_alloc: None, ..setup });
         assert_eq!(&back[11..14], &[TILE_COORDINATES, 1, 0]);
+        // A job with no bin list (Mesa's blit for glReadPixels): a colour
+        // load and store per tile, no branch, only the submit's tiles.
+        let blit = RenderSetup {
+            width: 1024,
+            height: 768,
+            color_read: Some(RenderSurface { addr: 0xc000_0000, bits: LOADSTORE_BUFFER_COLOR }),
+            zs_write: None,
+            clear: None,
+            tile_alloc: None,
+            tiles: Some(render_tiles(1024, 768, 1, 2, 2, 2).unwrap()),
+            ..setup
+        };
+        let b = rcl(&blit);
+        let tile = 7 + 3 + 1;
+        assert_eq!(b.len(), 11 + 2 * tile);
+        assert_eq!(&b[11 + 7..11 + 10], &[TILE_COORDINATES, 1, 2]);
+        assert_eq!(&b[11 + tile + 7..11 + tile + 11], &[TILE_COORDINATES, 2, 2, STORE_MS_TILE_BUFFER_AND_EOF]);
+        // The tile range as vc4_get_rcl(), and inside the frame.
+        assert_eq!(render_tiles(1024, 768, 0, 0, 15, 11), Ok((0, 0, 15, 11)));
+        for (a, b, c, d) in [(2, 0, 1, 0), (0, 2, 0, 1), (0, 0, 16, 11), (0, 0, 15, 12)] {
+            assert!(render_tiles(1024, 768, a, b, c, d).is_err(), "{a},{b}-{c},{d}");
+        }
     }
 
     #[test]

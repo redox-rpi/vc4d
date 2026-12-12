@@ -574,7 +574,9 @@ impl Gpu {
 
     /// vc4_flush_caches(), the bin job on thread 0 and, once it flushed
     /// (FLDONE), the render job on thread 1 (FRDONE). Err after a timeout.
-    fn run(&mut self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<JobTimes, String> {
+    /// Runs a job: the bin list (if any) to its flush, then the render
+    /// list to its end.
+    fn run(&mut self, job: u64, bcl: Option<(u32, u32)>, rcl: (u32, u32)) -> std::result::Result<JobTimes, String> {
         let clock = self.clock();
         self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
         self.v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
@@ -584,10 +586,16 @@ impl Gpu {
         self.ack();
         let before = errstat(self.v3d.read(V3D_ERRSTAT));
         let (bfc, rfc) = (self.v3d.read(V3D_BFC) & 0xff, self.v3d.read(V3D_RFC) & 0xff);
-        self.v3d.write(V3D_CT0CA, bcl.0);
-        self.v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
-        let Some(bin) = self.wait(V3D_BFC, bfc) else {
-            return Err(format!("the bin job did not flush within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
+        let bin = match bcl {
+            Some((start, len)) => {
+                self.v3d.write(V3D_CT0CA, start);
+                self.v3d.write(V3D_CT0EA, start + len);
+                let Some(bin) = self.wait(V3D_BFC, bfc) else {
+                    return Err(format!("the bin job did not flush within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
+                };
+                bin
+            }
+            None => Waited { time: Duration::ZERO, irqs: 0, timers: 0, stale: 0, spins: 0 },
         };
         let after_bin = errstat(self.v3d.read(V3D_ERRSTAT));
         self.v3d.write(V3D_CT1CA, rcl.0);
@@ -913,16 +921,19 @@ impl V3d21 {
         if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return Err(bad(format!("surface {width}x{height}: 1 to 2048 each")));
         }
-        let (tx, ty) = cl::tiles(width, height);
-        if (s.min_x_tile, s.min_y_tile) != (0, 0) || (u32::from(s.max_x_tile) + 1, u32::from(s.max_y_tile) + 1) != (tx, ty) {
+        // The tiles to render: Mesa sends the drawn part (a scissored draw,
+        // a blit); vc4_get_rcl() renders only those.
+        let tiles = cl::render_tiles(width, height, s.min_x_tile, s.min_y_tile, s.max_x_tile, s.max_y_tile).map_err(bad)?;
+        // No bin list (vc4_get_rcl()'s has_bin false): a job of loads and
+        // stores only, as Mesa's blits (glReadPixels of a linear buffer
+        // into a tiled one). Then there is nothing to shade.
+        let has_bin = !s.bin_cl.is_empty();
+        if !has_bin && (s.shader_rec_count != 0 || !s.shader_rec.is_empty() || !s.uniforms.is_empty()) {
             return Err(bad(format!(
-                "tiles {},{} to {},{}: the whole surface, 0,0 to {},{}",
-                s.min_x_tile,
-                s.min_y_tile,
-                s.max_x_tile,
-                s.max_y_tile,
-                tx - 1,
-                ty - 1
+                "no bin list, but {} shader record(s), {} record bytes, {} uniform bytes",
+                s.shader_rec_count,
+                s.shader_rec.len(),
+                s.uniforms.len()
             )));
         }
         for (surface, name) in [(&s.msaa_color_write, "MSAA colour"), (&s.msaa_zs_write, "MSAA Z/S")] {
@@ -1004,23 +1015,31 @@ impl V3d21 {
                 }
             }
         }
-        let job = cl::BinJob { bcl: &s.bin_cl, recs: &[], gl_recs: &recs, bos: &bos, width, height };
-        let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, BIN_OVERFLOW);
         let mem = |len: u32| alloc(len as usize).map_err(|why| refuse(id, what, why, ENOMEM));
-        let (tile_state, tile_alloc, mut rec_mem, mut unif_mem) = (mem(state_len)?, mem(alloc_len)?, mem(recs_len)?, mem(unif_len)?);
         let bus = |dma: &Dma<[u8]>| RAM_BUS | dma.physical() as u32;
-        let layout = cl::Layout {
-            tile_state: bus(&tile_state),
-            tile_alloc: bus(&tile_alloc),
-            tile_alloc_size: alloc_len,
-            recs: bus(&rec_mem),
-            uniforms: bus(&unif_mem),
+        // The daemon's memory for the bin job, kept until the job ran.
+        let mut keep: Vec<Dma<[u8]>> = Vec::new();
+        let (bcl, primitives, tile_alloc) = if has_bin {
+            let job = cl::BinJob { bcl: &s.bin_cl, recs: &[], gl_recs: &recs, bos: &bos, width, height };
+            let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, BIN_OVERFLOW);
+            let (tile_state, tile_alloc, mut rec_mem, mut unif_mem) = (mem(state_len)?, mem(alloc_len)?, mem(recs_len)?, mem(unif_len)?);
+            let layout = cl::Layout {
+                tile_state: bus(&tile_state),
+                tile_alloc: bus(&tile_alloc),
+                tile_alloc_size: alloc_len,
+                recs: bus(&rec_mem),
+                uniforms: bus(&unif_mem),
+            };
+            let v = cl::validate(&job, &layout).map_err(bad)?;
+            rec_mem[..v.recs.len()].copy_from_slice(&v.recs);
+            for (i, u) in v.uniforms.iter().enumerate() {
+                unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
+            }
+            keep.extend([tile_state, tile_alloc, rec_mem, unif_mem]);
+            (Some(v.bcl), v.primitives, Some(layout.tile_alloc))
+        } else {
+            (None, 0, None)
         };
-        let v = cl::validate(&job, &layout).map_err(bad)?;
-        rec_mem[..v.recs.len()].copy_from_slice(&v.recs);
-        for (i, u) in v.uniforms.iter().enumerate() {
-            unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
-        }
         let fixed = s.flags & uapi::SUBMIT_FIXED_RCL_ORDER != 0;
         let rcl = cl::rcl(&cl::RenderSetup {
             width,
@@ -1030,23 +1049,30 @@ impl V3d21 {
             zs_read: loadstore[1],
             zs_write: loadstore[2],
             clear: (s.flags & uapi::SUBMIT_USE_CLEAR_COLOR != 0).then_some((s.clear_color, s.clear_z, s.clear_s)),
-            tile_alloc: Some(layout.tile_alloc),
+            tile_alloc,
             decreasing_x: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_X == 0,
             decreasing_y: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_Y == 0,
+            tiles: Some(tiles),
         });
-        let (mut bcl_mem, mut rcl_mem) = (mem(v.bcl.len() as u32)?, mem(rcl.len() as u32)?);
-        bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
+        let bcl_mem = match &bcl {
+            Some(b) => {
+                let mut m = mem(b.len() as u32)?;
+                m[..b.len()].copy_from_slice(b);
+                Some(m)
+            }
+            None => None,
+        };
+        let mut rcl_mem = mem(rcl.len() as u32)?;
         rcl_mem[..rcl.len()].copy_from_slice(&rcl);
+        let bcl_len = bcl.as_ref().map_or(0, |b| b.len());
 
         *seqno += 1;
         let n = *seqno;
         debug(&format!(
-            "client {id}: job {n}: {width}x{height}, {} BOs, bin list {} -> {} bytes, {} GL record(s), {} primitive(s)",
+            "client {id}: job {n}: {width}x{height}, tiles {tiles:?}, {} BOs, bin list {} -> {bcl_len} bytes, {} GL record(s), {primitives} primitive(s)",
             own.len(),
             s.bin_cl.len(),
-            v.bcl.len(),
             recs.len(),
-            v.primitives
         ));
         match gpu {
             None => {
@@ -1058,7 +1084,7 @@ impl V3d21 {
                 // wrote, and the CPU then reads what V3D wrote.
                 let imported: Vec<(usize, usize)> = own.iter().filter_map(|b| b.imported()).collect();
                 imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
-                let ran = g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32));
+                let ran = g.run(n, bcl_mem.as_ref().map(|m| (bus(m), bcl_len as u32)), (bus(&rcl_mem), rcl.len() as u32));
                 imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
                 ran
             } {
