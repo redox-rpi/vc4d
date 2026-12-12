@@ -59,6 +59,8 @@
 //     count is within 2 % of the area, its centre has the triangle colour,
 //     the top corners the clear colour, and the checker rejected its bad
 //     cases
+//   --alloc-test: redox-rpi#1091, physically contiguous buffers of 2 to
+//     8 MiB and the number of free 4 MiB blocks; no V3D access
 //   --check-only: only the checker's own cases (the good triangle job and
 //     the bad ones) and the shader check, without touching V3D (QEMU)
 //   --off: V3D power off afterwards (GRAFX, and the firmware's domain if
@@ -302,6 +304,54 @@ fn bo(len: usize, what: &str) -> Option<Dma<[u8]>> {
             None
         }
     }
+}
+
+/// redox-rpi#1091: physically contiguous buffers (common::dma, the kernel's
+/// `zeroed@uc?phys_contiguous`) of growing sizes, each freed again, then as
+/// many 4 MiB buffers as the kernel gives (up to 64, so 256 MiB), to count
+/// the free blocks of the largest order. No V3D access.
+fn alloc_test() {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * KIB;
+    let memory = || fs::read_to_string("/scheme/sys/memory").map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+    say(&format!("alloc: kernel memory before: {}", memory().unwrap_or_else(|e| format!("({e})"))));
+    for (len, name) in [
+        (2 * MIB, "2 MiB"),
+        (4 * MIB - 4 * KIB, "4 MiB - 4 KiB"),
+        (4 * MIB, "4 MiB"),
+        (4 * MIB + 4 * KIB, "4 MiB + 4 KiB"),
+        (5 * MIB, "5 MiB"),
+        (8 * MIB, "8 MiB"),
+        (1920 * 1080 * 4, "1920x1080x4 (8,294,400 B)"),
+    ] {
+        match Dma::<[u8]>::zeroed_slice(len) {
+            Ok(buf) => say(&format!("alloc: {name}: OK at phys {:#x}", buf.physical())),
+            Err(err) => say(&format!("alloc: {name}: FAIL {err}")),
+        }
+    }
+    let mut held = Vec::new();
+    let mut why = String::from("limit of 64 reached");
+    while held.len() < 64 {
+        match Dma::<[u8]>::zeroed_slice(4 * MIB) {
+            Ok(buf) => held.push(buf),
+            Err(err) => {
+                why = err.to_string();
+                break;
+            }
+        }
+    }
+    let mut phys: Vec<usize> = held.iter().map(|b| b.physical()).collect();
+    phys.sort_unstable();
+    let adjacent = phys.windows(2).filter(|w| w[1] == w[0] + 4 * MIB).count();
+    say(&format!(
+        "alloc: {} buffers of 4 MiB held at once ({} MiB), then {why}; {adjacent} of them directly follow another",
+        held.len(),
+        held.len() * 4
+    ));
+    say(&format!("alloc: kernel memory with them held: {}", memory().unwrap_or_else(|e| format!("({e})"))));
+    drop(held);
+    say(&format!("alloc: kernel memory after: {}", memory().unwrap_or_else(|e| format!("({e})"))));
+    say("PASS: alloc test done (results above)");
 }
 
 fn bus(dma: &Dma<[u8]>) -> u32 {
@@ -600,6 +650,10 @@ fn main() {
         std::process::exit(if ok { 0 } else { 1 });
     }
     common::init();
+    if flag("--alloc-test") {
+        alloc_test();
+        std::process::exit(0);
+    }
 
     match fs::read_to_string("/scheme/rpi-firmware/board") {
         Ok(board) => board.lines().for_each(|l| say(&format!("board: {l}"))),
