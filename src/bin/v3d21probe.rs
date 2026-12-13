@@ -46,7 +46,15 @@
 // shader). The client's part is built here too; the probe then plays the
 // daemon: it checks the job, fills in the addresses and submits it.
 //
-// v3d21probe [--clear | --triangle] [--width W] [--height H]
+// Step 3a (--gl-triangle): the same triangle with GL shader state: a
+// coordinate and a vertex shader (pass-through, v3d21/qpu.rs) run on the
+// QPUs before the fragment shader, read their attributes from the VPM and
+// write the shaded vertices back; the checker gains GL shader records and
+// the vertex-shader rules (VPM read, write and setup; never VPM_ADDR).
+// Every stage logs V3D_ERRSTAT with its bits named (step 2 showed bit 8,
+// VPMEFNA, after renders from 640x480 on).
+//
+// v3d21probe [--clear | --triangle | --gl-triangle] [--width W] [--height H]
 //            [--colour 0xAABBGGRR] [--off] [--no-watchdog] [--firmware]
 //            [--fw-settle MS] [--hold MS] [--no-v3d-slow] [--retry]
 //            [--power-wait S] [--watch S]
@@ -59,8 +67,11 @@
 //     count is within 2 % of the area, its centre has the triangle colour,
 //     the top corners the clear colour, and the checker rejected its bad
 //     cases
-//   --check-only: only the checker's own cases (the good triangle job and
-//     the bad ones) and the shader check, without touching V3D (QEMU)
+//   --gl-triangle: as --triangle, with GL shader state (step 3a); PASS on
+//     the same conditions, the GL checker cases included
+//   --check-only: only the checker's own cases (the good triangle jobs,
+//     NV and GL, and the bad ones) and the shader checks, without touching
+//     V3D (QEMU)
 //   --off: V3D power off afterwards (GRAFX, and the firmware's domain if
 //     it is on), whoever switched it on
 //   --no-watchdog: do not arm the SoC watchdog around the V3D accesses
@@ -167,6 +178,7 @@ const V3D_CT1CA: usize = 0x114;
 const V3D_CTRUN: u32 = 1 << 5;
 const V3D_CTERR: u32 = 1 << 3;
 const V3D_RFC: usize = 0x138;
+const V3D_VPACNTL: usize = 0x500;
 const V3D_VPMBASE: usize = 0x504;
 const V3D_ERRSTAT: usize = 0xf20;
 // vc4_v3d.c: "V3D" and version 2.
@@ -259,13 +271,13 @@ fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     let cs = v3d.read(V3D_CT1CS);
     let rfc_after = v3d.read(V3D_RFC) & 0xff;
     say(&format!(
-        "after {} us: CT1CS {cs:#x} (run {}, error {}), CT1CA {:#x}, RFC {rfc_after}, INTCTL {:#x}, ERRSTAT {:#x}",
+        "after {} us: CT1CS {cs:#x} (run {}, error {}), CT1CA {:#x}, RFC {rfc_after}, INTCTL {:#x}, ERRSTAT {}",
         took.as_micros(),
         cs & V3D_CTRUN != 0,
         cs & V3D_CTERR != 0,
         v3d.read(V3D_CT1CA),
         v3d.read(V3D_INTCTL),
-        v3d.read(V3D_ERRSTAT),
+        errstat(v3d.read(V3D_ERRSTAT)),
     ));
     if !done {
         say("FAIL: the render job did not end within 500 ms (RFC did not change)");
@@ -344,7 +356,7 @@ fn checker_self_test(width: u32, height: u32) -> bool {
     ];
     let mut ok = true;
     for (what, bcl, recs) in &cases {
-        match cl::validate(&cl::BinJob { bcl, recs, bos: &bos, width, height }, &layout) {
+        match cl::validate(&cl::BinJob { bcl, recs, gl_recs: &[], bos: &bos, width, height }, &layout) {
             Err(why) => say(&format!("checker: rejected {what}: {why}")),
             Ok(_) => {
                 say(&format!("checker: FAIL: accepted {what}"));
@@ -364,52 +376,172 @@ fn checker_self_test(width: u32, height: u32) -> bool {
     ok
 }
 
-/// The --triangle job: a bin job and a render job. True on PASS.
-fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
-    let checker = checker_self_test(width, height);
+/// Step 3a: the GL triangle job passes, and the bad GL cases are rejected.
+fn gl_checker_self_test(width: u32, height: u32) -> bool {
+    let fs = qpu::bytes(&qpu::FLAT_COLOUR);
+    let vs = qpu::bytes(&qpu::pass_through(3));
+    let cs = qpu::bytes(&qpu::pass_through(7));
+    let indices = [0u8, 1, 2, 0];
+    let vertices = [0u8; 84];
+    let bos = [
+        cl::Bo { bus: 0xc000_0000, size: fs.len() as u32, data: &fs, shader: qpu::validate_kind(&fs, qpu::Kind::Fragment).ok() },
+        cl::Bo { bus: 0xc000_1000, size: 4, data: &indices, shader: None },
+        cl::Bo { bus: 0xc000_2000, size: 84, data: &vertices, shader: None },
+        cl::Bo { bus: 0xc000_3000, size: vs.len() as u32, data: &vs, shader: qpu::validate_kind(&vs, qpu::Kind::Vertex).ok() },
+        cl::Bo { bus: 0xc000_4000, size: cs.len() as u32, data: &cs, shader: qpu::validate_kind(&cs, qpu::Kind::Vertex).ok() },
+    ];
+    let layout = cl::Layout { tile_state: 0xc010_0000, tile_alloc: 0xc020_0000, tile_alloc_size: 0x4_0000, recs: 0xc030_0000, uniforms: 0xc040_0000 };
+    let good = cl::gl_triangle_bcl(width, height, 1, 2, 2);
+    let rec = |change: &dyn Fn(&mut cl::GlShaderRec)| {
+        let mut r = cl::gl_triangle_rec(0, 3, 4, 2, 0xff00_ff00);
+        change(&mut r);
+        r
+    };
+    let run = |bcl: &[u8], r: cl::GlShaderRec| cl::validate(&cl::BinJob { bcl, recs: &[], gl_recs: &[r], bos: &bos, width, height }, &layout);
+    let mut ok = match run(&good, rec(&|_| {})) {
+        Ok(v) => {
+            say(&format!(
+                "checker: accepted the GL triangle job: shaders {} + {} + {} instructions, bin list {} -> {} bytes, GL record {} bytes",
+                fs.len() / 8,
+                vs.len() / 8,
+                cs.len() / 8,
+                good.len(),
+                v.bcl.len(),
+                v.recs.len()
+            ));
+            true
+        }
+        Err(why) => {
+            say(&format!("checker: FAIL: the GL triangle job: {why}"));
+            false
+        }
+    };
+    let mut extended = good.clone();
+    let gs = extended.iter().position(|&b| b == cl::GL_SHADER_STATE).unwrap_or(0);
+    extended[gs + 1] |= 1 << 3;
+    let cases: [(&str, Vec<u8>, cl::GlShaderRec); 5] = [
+        ("a fragment shader as the vertex shader", good.clone(), rec(&|r| r.vs_bo = 0)),
+        ("a coordinate shader BO that is no checked shader", good.clone(), rec(&|r| r.cs_bo = 2)),
+        ("a maximum index past the attribute arrays", cl::gl_triangle_bcl(width, height, 1, 3, 2), rec(&|_| {})),
+        ("an extended GL shader record", extended, rec(&|_| {})),
+        ("a coordinate shader VPM offset past its attributes", good.clone(), rec(&|r| r.attrs[1].cs_vpm_offset = 20)),
+    ];
+    for (what, bcl, r) in cases {
+        match run(&bcl, r) {
+            Err(why) => say(&format!("checker: rejected {what}: {why}")),
+            Ok(_) => {
+                say(&format!("checker: FAIL: accepted {what}"));
+                ok = false;
+            }
+        }
+    }
+    // A vertex shader that starts a VPM DMA (VPM_ADDR, both files).
+    for file_b in [false, true] {
+        let dma = qpu::bytes(&[qpu::ldi(50, file_b, 0), qpu::nop(qpu::SIG_PROG_END), qpu::nop(qpu::SIG_NONE), qpu::nop(qpu::SIG_NONE)]);
+        match qpu::validate_kind(&dma, qpu::Kind::Vertex) {
+            Err(why) => say(&format!("checker: rejected a vertex shader writing VPM_ADDR on file {}: {why}", if file_b { "B" } else { "A" })),
+            Ok(_) => {
+                say("checker: FAIL: accepted a vertex shader writing VPM_ADDR");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+/// V3D_ERRSTAT with its set bits named (vc4_regs.h).
+fn errstat(v: u32) -> String {
+    const NAMES: [&str; 16] = [
+        "VPAEABB", "VPAERGS", "VPAEBRGL", "VPAERRGL", "VPMEWR", "VPMERR", "VPMERNA", "VPMEWNA",
+        "VPMEFNA", "VPMEAS", "VDWE", "VCDE", "VCDI", "VCMRE", "VCMBE", "L2CARE",
+    ];
+    let set: Vec<&str> = (0..16).filter(|b| v & (1 << b) != 0).map(|b| NAMES[b]).collect();
+    format!("{v:#x} ({})", if set.is_empty() { "none".to_string() } else { set.join(" ") })
+}
+
+/// The --triangle job: a bin job and a render job; with `gl`, GL shader
+/// state (--gl-triangle). True on PASS.
+fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32, gl: bool) -> bool {
+    let mode = if gl { "GL triangle" } else { "triangle" };
+    let checker = checker_self_test(width, height) && (!gl || gl_checker_self_test(width, height));
     let tri_colour = if colour == 0xff00_ff00 { 0xffff_00ff } else { 0xff00_ff00 };
 
     // The client's BOs.
-    let code = qpu::bytes(&qpu::FLAT_COLOUR);
-    let info = match qpu::validate(&code) {
-        Ok(info) => info,
+    let check = |code: &[u8], kind: qpu::Kind, what: &str| match qpu::validate_kind(code, kind) {
+        Ok(info) => {
+            say(&format!("shader: {what}: {} instructions, {} uniform(s), passed the {kind:?} check", info.instructions, info.uniforms));
+            Some(info)
+        }
         Err(why) => {
-            say(&format!("FAIL: the fixed fragment shader did not pass the check: {why}"));
-            return false;
+            say(&format!("FAIL: the fixed {what} did not pass the check: {why}"));
+            None
         }
     };
-    say(&format!("shader: {} instructions, {} uniform(s), passed the check", info.instructions, info.uniforms));
+    let code = qpu::bytes(&qpu::FLAT_COLOUR);
+    let vs_code = qpu::bytes(&qpu::pass_through(3));
+    let cs_code = qpu::bytes(&qpu::pass_through(7));
+    let Some(info) = check(&code, qpu::Kind::Fragment, "fragment shader") else {
+        return false;
+    };
+    let (vs_info, cs_info) = if gl {
+        let (Some(v), Some(c)) = (check(&vs_code, qpu::Kind::Vertex, "vertex shader"), check(&cs_code, qpu::Kind::Vertex, "coordinate shader")) else {
+            return false;
+        };
+        (Some(v), Some(c))
+    } else {
+        (None, None)
+    };
     let corners = [(width / 2, height / 8), (width / 8, height * 7 / 8), (width * 7 / 8, height * 7 / 8)];
     let mut vdata = cl::Cl::default();
     for (x, y) in corners {
-        // X, Y in 12.4 fixed point, Z, 1/W; no varyings.
-        vdata.u16((x << 4) as u16).u16((y << 4) as u16).f32(1.0).f32(1.0);
+        if gl {
+            // Clip coordinates, then the screen position (cl::gl_vertex).
+            for w in cl::gl_vertex(width, height, x, y) {
+                vdata.u32(w);
+            }
+        } else {
+            // X, Y in 12.4 fixed point, Z, 1/W; no varyings.
+            vdata.u16((x << 4) as u16).u16((y << 4) as u16).f32(1.0).f32(1.0);
+        }
     }
-    let (Some(mut shader), Some(mut indices), Some(mut vertices), Some(fb)) = (
+    let (Some(mut shader), Some(mut indices), Some(mut vertices), Some(fb), Some(mut vs), Some(mut cs)) = (
         bo(code.len(), "the shader BO"),
         bo(4, "the index BO"),
         bo(vdata.0.len(), "the vertex BO"),
         bo((width * height * 4) as usize, "the colour BO"),
+        bo(vs_code.len(), "the vertex shader BO"),
+        bo(cs_code.len(), "the coordinate shader BO"),
     ) else {
         return false;
     };
     shader[..code.len()].copy_from_slice(&code);
+    vs[..vs_code.len()].copy_from_slice(&vs_code);
+    cs[..cs_code.len()].copy_from_slice(&cs_code);
     indices[..3].copy_from_slice(&[0, 1, 2]);
     vertices[..vdata.0.len()].copy_from_slice(&vdata.0);
     let mut fb = fb;
     for p in fb.chunks_exact_mut(4) {
         p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
     }
-    let bcl_in = cl::triangle_bcl(width, height, 1, 2);
-    let recs_in = [cl::NvShaderRec { flags: 1, stride: 12, varyings: 0, shader_bo: 0, vertex_bo: 2, vertex_offset: 0, uniforms: vec![tri_colour] }];
+    let bcl_in = if gl { cl::gl_triangle_bcl(width, height, 1, 2, 2) } else { cl::triangle_bcl(width, height, 1, 2) };
+    let recs_in = if gl {
+        vec![]
+    } else {
+        vec![cl::NvShaderRec { flags: 1, stride: 12, varyings: 0, shader_bo: 0, vertex_bo: 2, vertex_offset: 0, uniforms: vec![tri_colour] }]
+    };
+    let gl_recs_in = if gl { vec![cl::gl_triangle_rec(0, 3, 4, 2, tri_colour)] } else { vec![] };
 
     // The daemon's side: its memory, the check, the copies.
+    // BOs: 0 fragment shader, 1 indices, 2 vertices, 3 vertex shader,
+    // 4 coordinate shader.
     let bos = [
         cl::Bo { bus: bus(&shader), size: code.len() as u32, data: &shader[..code.len()], shader: Some(info) },
         cl::Bo { bus: bus(&indices), size: 3, data: &indices[..3], shader: None },
         cl::Bo { bus: bus(&vertices), size: vdata.0.len() as u32, data: &vertices[..vdata.0.len()], shader: None },
+        cl::Bo { bus: bus(&vs), size: vs_code.len() as u32, data: &vs[..vs_code.len()], shader: vs_info },
+        cl::Bo { bus: bus(&cs), size: cs_code.len() as u32, data: &cs[..cs_code.len()], shader: cs_info },
     ];
-    let job = cl::BinJob { bcl: &bcl_in, recs: &recs_in, bos: &bos, width, height };
+    let job = cl::BinJob { bcl: &bcl_in, recs: &recs_in, gl_recs: &gl_recs_in, bos: &bos, width, height };
     // The binner's further blocks come from the tile allocation memory
     // too; 256 KiB is far more than one triangle needs.
     let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, 256 * 1024);
@@ -431,7 +563,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     let v = match cl::validate(&job, &layout) {
         Ok(v) => v,
         Err(why) => {
-            say(&format!("FAIL: the triangle job did not pass the check: {why}"));
+            say(&format!("FAIL: the {mode} job did not pass the check: {why}"));
             return false;
         }
     };
@@ -446,7 +578,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     bcl[..v.bcl.len()].copy_from_slice(&v.bcl);
     rcl_bo[..rcl.len()].copy_from_slice(&rcl);
     say(&format!(
-        "triangle: checked: bin list {} -> {} bytes, {} primitive(s), {}x{} tiles; tile state {state_len} bytes at {:#x}, \
+        "{mode}: checked: bin list {} -> {} bytes, {} primitive(s), {}x{} tiles; tile state {state_len} bytes at {:#x}, \
          tile allocation {alloc_len} bytes at {:#x}, render list {} bytes; colour BO at {:#x}, clear {colour:#010x}, triangle {tri_colour:#010x}",
         bcl_in.len(),
         v.bcl.len(),
@@ -468,7 +600,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     let (bfc, rfc) = (v3d.read(V3D_BFC) & 0xff, v3d.read(V3D_RFC) & 0xff);
     let state = |when: &str| {
         say(&format!(
-            "{when}: CT0CS {:#x} CT0CA {:#x} CT1CS {:#x} CT1CA {:#x} PCS {:#x} BFC {} RFC {} BPCA {:#x} BPCS {:#x} INTCTL {:#x} ERRSTAT {:#x}",
+            "{when}: CT0CS {:#x} CT0CA {:#x} CT1CS {:#x} CT1CA {:#x} PCS {:#x} BFC {} RFC {} BPCA {:#x} BPCS {:#x} INTCTL {:#x} ERRSTAT {}",
             v3d.read(V3D_CT0CS),
             v3d.read(V3D_CT0CA),
             v3d.read(V3D_CT1CS),
@@ -479,7 +611,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
             v3d.read(V3D_BPCA),
             v3d.read(V3D_BPCS),
             v3d.read(V3D_INTCTL),
-            v3d.read(V3D_ERRSTAT),
+            errstat(v3d.read(V3D_ERRSTAT)),
         ))
     };
     state("before");
@@ -528,7 +660,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     let close = tri.abs_diff(area) * 50 <= area;
     let ok = checker && close && other == 0 && centre == tri_colour && tl == colour && tr == colour;
     say(&format!(
-        "{}: triangle {width}x{height}, bin {} us, render {} us, checker {}",
+        "{}: {mode} {width}x{height}, bin {} us, render {} us, checker {}",
         if ok { "PASS" } else { "FAIL" },
         bin_time.as_micros(),
         render_time.as_micros(),
@@ -554,6 +686,7 @@ fn main() {
     };
     let run_clear = flag("--clear");
     let run_triangle = flag("--triangle");
+    let run_gl = flag("--gl-triangle");
     let off = flag("--off");
     let watchdog = !flag("--no-watchdog");
     let width = number("--width", 256);
@@ -585,7 +718,7 @@ fn main() {
             let recs = [cl::NvShaderRec { flags: 1, stride: 12, varyings: 0, shader_bo: 0, vertex_bo: 2, vertex_offset: 0, uniforms: vec![0xff00_ff00] }];
             let bcl = cl::triangle_bcl(width, height, 1, 2);
             let layout = cl::Layout { tile_state: 0xc010_0000, tile_alloc: 0xc020_0000, tile_alloc_size: 0x4_0000, recs: 0xc030_0000, uniforms: 0xc040_0000 };
-            match (info, cl::validate(&cl::BinJob { bcl: &bcl, recs: &recs, bos: &bos, width, height }, &layout)) {
+            match (info, cl::validate(&cl::BinJob { bcl: &bcl, recs: &recs, gl_recs: &[], bos: &bos, width, height }, &layout)) {
                 (Ok(i), Ok(v)) => {
                     say(&format!("checker: accepted the triangle job: shader {} instructions, bin list {} -> {} bytes, {} primitive(s)", i.instructions, bcl.len(), v.bcl.len(), v.primitives));
                     true
@@ -595,7 +728,7 @@ fn main() {
                     false
                 }
             }
-        };
+        } && gl_checker_self_test(width, height);
         say(&format!("{}: checker only, no V3D access", if ok { "PASS" } else { "FAIL" }));
         std::process::exit(if ok { 0 } else { 1 });
     }
@@ -730,6 +863,14 @@ fn main() {
         if ok { "PASS" } else { "FAIL" }
     ));
 
+    if ok && (run_clear || run_triangle || run_gl) {
+        say(&format!(
+            "V3D after power-up: ERRSTAT {}, VPMBASE {:#x}, VPACNTL {:#x}",
+            errstat(v3d.read(V3D_ERRSTAT)),
+            v3d.read(V3D_VPMBASE),
+            v3d.read(V3D_VPACNTL)
+        ));
+    }
     if ok && run_clear {
         // vc4_v3d_init_hw()
         v3d.write(V3D_VPMBASE, 0);
@@ -739,7 +880,13 @@ fn main() {
         if !run_clear {
             v3d.write(V3D_VPMBASE, 0);
         }
-        ok = triangle_job(&v3d, width, height, colour);
+        ok = triangle_job(&v3d, width, height, colour, false);
+    }
+    if ok && run_gl {
+        if !run_clear && !run_triangle {
+            v3d.write(V3D_VPMBASE, 0);
+        }
+        ok = triangle_job(&v3d, width, height, colour, true);
     }
 
     if watchdog {

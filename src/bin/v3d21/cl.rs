@@ -24,10 +24,16 @@
 //
 // This subset knows the packets of a flat-shaded triangle with shaded
 // vertices (NV_SHADER_STATE, "no vertex shading": the client gives
-// screen coordinates, so no coordinate or vertex shader runs). GL shader
-// state with vertex and coordinate shaders follows in step 3.
+// screen coordinates, so no coordinate or vertex shader runs), and since
+// step 3a GL shader state (validate_gl_shader_state(),
+// validate_gl_shader_rec()): a GL shader record names a fragment, a vertex
+// and a coordinate shader BO and up to 8 attribute arrays. The client
+// hands the records over separately, as for NV; the n-th GL_SHADER_STATE
+// packet uses the n-th GL record, and its low four bits (the attribute
+// count, the extended-record bit) are the client's. Every attribute array
+// is checked against the maximum index of each primitive drawn with it.
 
-use super::qpu::ShaderInfo;
+use super::qpu::{Kind, ShaderInfo};
 
 // vc4_packet.h
 pub const NOP: u8 = 1;
@@ -42,10 +48,13 @@ pub const STORE_TILE_BUFFER_GENERAL: u8 = 28;
 pub const INDEXED_PRIMITIVE_LIST: u8 = 32;
 pub const GL_ARRAY_PRIMITIVE: u8 = 33;
 pub const PRIMITIVE_LIST_FORMAT: u8 = 56;
+pub const GL_SHADER_STATE: u8 = 64;
 pub const NV_SHADER_STATE: u8 = 65;
 pub const CONFIGURATION_BITS: u8 = 96;
 pub const CLIP_WINDOW: u8 = 102;
 pub const VIEWPORT_OFFSET: u8 = 103;
+pub const CLIPPER_XY_SCALING: u8 = 105;
+pub const CLIPPER_Z_SCALING: u8 = 106;
 pub const TILE_BINNING_MODE_CONFIG: u8 = 112;
 pub const TILE_RENDERING_MODE_CONFIG: u8 = 113;
 pub const CLEAR_COLORS: u8 = 114;
@@ -66,6 +75,13 @@ const BIN_CONFIG_ALLOC_BLOCK_SIZE_128: u8 = 2 << 5;
 // "enable clipping" bit Mesa sets for shaded vertices.
 const NV_REC_SINGLE_THREAD: u8 = 1 << 0;
 const NV_REC_CLIPPED: u8 = 1 << 2;
+// GL shader record flags (the same two bits, 16 bits wide): bit 1, point
+// size in the shaded vertex, is not supported.
+const GL_REC_SINGLE_THREAD: u16 = 1 << 0;
+const GL_REC_CLIPPED: u16 = 1 << 2;
+/// GL_SHADER_STATE's low bits: attribute count (0 means 8), extended record.
+const GL_STATE_COUNT_MASK: u32 = 0x7;
+const GL_STATE_EXTENDED: u32 = 1 << 3;
 
 /// 32-bit colour without multisampling: 64 x 64 pixel tiles.
 pub const TILE: u32 = 64;
@@ -79,6 +95,10 @@ pub const TILE_ALLOC_INIT_BYTES: u32 = 32;
 pub const NV_VERTEX_BYTES: u32 = 12;
 /// An NV shader record, as V3D reads it; 16-byte aligned.
 pub const NV_REC_BYTES: u32 = 16;
+/// A GL shader record without its attribute records, and one attribute
+/// record (vc4_validate.c: 36 + 8 per attribute).
+pub const GL_REC_BYTES: u32 = 36;
+pub const GL_ATTR_BYTES: u32 = 8;
 
 /// The packets this subset knows, with their size, opcode included.
 fn packet_size(op: u8) -> Option<usize> {
@@ -87,7 +107,8 @@ fn packet_size(op: u8) -> Option<usize> {
         INDEXED_PRIMITIVE_LIST => 14,
         GL_ARRAY_PRIMITIVE => 10,
         PRIMITIVE_LIST_FORMAT => 2,
-        NV_SHADER_STATE => 5,
+        NV_SHADER_STATE | GL_SHADER_STATE => 5,
+        CLIPPER_XY_SCALING | CLIPPER_Z_SCALING => 9,
         CONFIGURATION_BITS => 4,
         CLIP_WINDOW => 9,
         VIEWPORT_OFFSET => 5,
@@ -118,10 +139,51 @@ pub struct NvShaderRec {
     pub uniforms: Vec<u32>,
 }
 
+/// An attribute array of a GL shader record, as the client hands it over.
+pub struct GlAttr {
+    pub bo: u32,
+    pub offset: u32,
+    /// Bytes per vertex, 1 to 64.
+    pub size: u8,
+    pub stride: u8,
+    /// Where the vertex and the coordinate shader find it in the VPM, in
+    /// bytes from the start of their attributes.
+    pub vs_vpm_offset: u8,
+    pub cs_vpm_offset: u8,
+}
+
+/// A GL shader record as the client hands it over: BO indices, not
+/// addresses. `vs_attrs` and `cs_attrs` select the attribute arrays each
+/// shader reads (bit n for `attrs[n]`).
+pub struct GlShaderRec {
+    pub flags: u16,
+    pub fs_varyings: u8,
+    pub fs_bo: u32,
+    pub fs_uniforms: Vec<u32>,
+    pub vs_bo: u32,
+    pub vs_uniforms: Vec<u32>,
+    pub vs_attrs: u8,
+    pub cs_bo: u32,
+    pub cs_uniforms: Vec<u32>,
+    pub cs_attrs: u8,
+    pub attrs: Vec<GlAttr>,
+}
+
+impl GlShaderRec {
+    /// Bytes V3D reads, padded to the 16-byte alignment of the next one.
+    fn bytes(&self) -> u32 {
+        (GL_REC_BYTES + GL_ATTR_BYTES * self.attrs.len() as u32).next_multiple_of(16)
+    }
+    fn uniforms(&self) -> usize {
+        self.fs_uniforms.len() + self.vs_uniforms.len() + self.cs_uniforms.len()
+    }
+}
+
 /// A bin job from a client.
 pub struct BinJob<'a> {
     pub bcl: &'a [u8],
     pub recs: &'a [NvShaderRec],
+    pub gl_recs: &'a [GlShaderRec],
     pub bos: &'a [Bo<'a>],
     pub width: u32,
     pub height: u32,
@@ -157,8 +219,17 @@ pub fn tiles(width: u32, height: u32) -> (u32, u32) {
 pub fn sizes(job: &BinJob, extra: u32) -> (u32, u32, u32, u32) {
     let (tx, ty) = tiles(job.width, job.height);
     let n = tx * ty;
-    let uniforms: usize = job.recs.iter().map(|r| r.uniforms.len()).sum();
-    (n * TILE_STATE_BYTES, n * TILE_ALLOC_INIT_BYTES + extra, job.recs.len() as u32 * NV_REC_BYTES, (uniforms * 4) as u32)
+    let uniforms: usize = job.recs.iter().map(|r| r.uniforms.len()).sum::<usize>()
+        + job.gl_recs.iter().map(GlShaderRec::uniforms).sum::<usize>();
+    let recs = job.recs.len() as u32 * NV_REC_BYTES + job.gl_recs.iter().map(GlShaderRec::bytes).sum::<u32>();
+    (n * TILE_STATE_BYTES, n * TILE_ALLOC_INIT_BYTES + extra, recs, (uniforms * 4) as u32)
+}
+
+/// The shader state the next primitives are drawn with.
+#[derive(Clone, Copy)]
+enum Shading<'a> {
+    Nv(&'a NvShaderRec),
+    Gl(&'a GlShaderRec),
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -209,12 +280,89 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
         recs.extend_from_slice(&(vertices.bus + rec.vertex_offset).to_le_bytes());
     }
 
+    // GL shader records, behind the NV ones (each 16-byte aligned):
+    // validate_gl_shader_rec() without textures.
+    let mut gl_offsets = Vec::new();
+    for (i, rec) in job.gl_recs.iter().enumerate() {
+        let at = |what: String| format!("GL shader record {i}: {what}");
+        gl_offsets.push(recs.len() as u32);
+        if rec.flags & !(GL_REC_SINGLE_THREAD | GL_REC_CLIPPED) != 0 {
+            return Err(at(format!("flags {:#x}", rec.flags)));
+        }
+        if rec.attrs.is_empty() || rec.attrs.len() > 8 {
+            return Err(at(format!("{} attribute arrays, 1 to 8", rec.attrs.len())));
+        }
+        let mut addr = |index: u32, kind: Kind, list: &[u32], what: &str| -> Result<(u32, u32), String> {
+            let b = bo(index).map_err(at)?;
+            let info = b.shader.ok_or_else(|| at(format!("{what} BO {index} did not pass the shader check")))?;
+            if info.kind != kind {
+                return Err(at(format!("{what} BO {index} was checked as a {:?} shader", info.kind)));
+            }
+            if list.len() != info.uniforms as usize {
+                return Err(at(format!("{what}: {} uniforms, the shader reads {}", list.len(), info.uniforms)));
+            }
+            let unif_bus = layout.uniforms + 4 * uniforms.len() as u32;
+            uniforms.extend_from_slice(list);
+            Ok((b.bus, unif_bus))
+        };
+        let (fs, fs_unif) = addr(rec.fs_bo, Kind::Fragment, &rec.fs_uniforms, "fragment shader")?;
+        let (vs, vs_unif) = addr(rec.vs_bo, Kind::Vertex, &rec.vs_uniforms, "vertex shader")?;
+        let (cs, cs_unif) = addr(rec.cs_bo, Kind::Vertex, &rec.cs_uniforms, "coordinate shader")?;
+        let all = (1u16 << rec.attrs.len()) - 1;
+        let mut totals = [0u32; 2];
+        for (n, select) in [rec.vs_attrs, rec.cs_attrs].into_iter().enumerate() {
+            if u16::from(select) & !all != 0 {
+                return Err(at(format!("{} shader selects attribute arrays {select:#04x} of {}", ["vertex", "coordinate"][n], rec.attrs.len())));
+            }
+            totals[n] = rec.attrs.iter().enumerate().filter(|(k, _)| select & (1 << k) != 0).map(|(_, a)| u32::from(a.size).next_multiple_of(4)).sum();
+        }
+        for (k, a) in rec.attrs.iter().enumerate() {
+            let b = bo(a.bo).map_err(at)?;
+            if a.size == 0 || a.size > 64 {
+                return Err(at(format!("attribute {k}: {} bytes, 1 to 64", a.size)));
+            }
+            if u64::from(a.offset) + u64::from(a.size) > u64::from(b.size) {
+                return Err(at(format!("attribute {k}: bytes {}..{} past BO {} ({} bytes)", a.offset, u64::from(a.offset) + u64::from(a.size), a.bo, b.size)));
+            }
+            for (select, offset, total, who) in [(rec.vs_attrs, a.vs_vpm_offset, totals[0], "vertex"), (rec.cs_attrs, a.cs_vpm_offset, totals[1], "coordinate")] {
+                if select & (1 << k) != 0 && (offset % 4 != 0 || u32::from(offset) + u32::from(a.size).next_multiple_of(4) > total) {
+                    return Err(at(format!("attribute {k}: {who} shader VPM offset {offset} for {} bytes, {total} in all", a.size)));
+                }
+            }
+        }
+        recs.extend_from_slice(&rec.flags.to_le_bytes());
+        recs.push(rec.fs_uniforms.len() as u8);
+        recs.push(rec.fs_varyings);
+        recs.extend_from_slice(&fs.to_le_bytes());
+        recs.extend_from_slice(&fs_unif.to_le_bytes());
+        for (select, total, code, unif, count) in [
+            (rec.vs_attrs, totals[0], vs, vs_unif, rec.vs_uniforms.len()),
+            (rec.cs_attrs, totals[1], cs, cs_unif, rec.cs_uniforms.len()),
+        ] {
+            recs.extend_from_slice(&(count as u16).to_le_bytes());
+            recs.push(select);
+            recs.push(total as u8);
+            recs.extend_from_slice(&code.to_le_bytes());
+            recs.extend_from_slice(&unif.to_le_bytes());
+        }
+        for a in &rec.attrs {
+            let b = bo(a.bo).map_err(at)?;
+            recs.extend_from_slice(&(b.bus + a.offset).to_le_bytes());
+            recs.push(a.size - 1);
+            recs.push(a.stride);
+            recs.push(a.vs_vpm_offset);
+            recs.push(a.cs_vpm_offset);
+        }
+        recs.resize(gl_offsets[i] as usize + rec.bytes() as usize, 0);
+    }
+
     let mut out = Vec::with_capacity(job.bcl.len());
     let mut at = 0;
     let mut binning_config = false;
     let mut binning_started = false;
     let mut handles: Option<[u32; 2]> = None;
-    let mut rec: Option<&NvShaderRec> = None;
+    let mut shading: Option<Shading> = None;
+    let mut gl_states = 0usize;
     let mut last = None;
     let mut primitives = 0;
     while at < job.bcl.len() {
@@ -264,15 +412,32 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
             }
             NV_SHADER_STATE => {
                 let index = u32_at(p, 1);
-                rec = Some(job.recs.get(index as usize).ok_or_else(|| err(format!("shader record {index} of {}", job.recs.len())))?);
+                shading = Some(Shading::Nv(job.recs.get(index as usize).ok_or_else(|| err(format!("shader record {index} of {}", job.recs.len())))?));
                 out.push(op);
                 out.extend_from_slice(&(layout.recs + index * NV_REC_BYTES).to_le_bytes());
+            }
+            GL_SHADER_STATE => {
+                let low = u32_at(p, 1);
+                let rec = job.gl_recs.get(gl_states).ok_or_else(|| err(format!("GL shader state {gl_states}, {} GL records", job.gl_recs.len())))?;
+                if low & !(GL_STATE_COUNT_MASK | GL_STATE_EXTENDED) != 0 {
+                    return Err(err(format!("{low:#x}: only the low four bits are the client's")));
+                }
+                if low & GL_STATE_EXTENDED != 0 {
+                    return Err(err("extended shader records are not supported".into()));
+                }
+                if (low & GL_STATE_COUNT_MASK) as usize != rec.attrs.len() % 8 {
+                    return Err(err(format!("{} attribute arrays, GL record {gl_states} has {}", low & GL_STATE_COUNT_MASK, rec.attrs.len())));
+                }
+                out.push(op);
+                out.extend_from_slice(&((layout.recs + gl_offsets[gl_states]) | low).to_le_bytes());
+                shading = Some(Shading::Gl(rec));
+                gl_states += 1;
             }
             INDEXED_PRIMITIVE_LIST | GL_ARRAY_PRIMITIVE => {
                 if !binning_started {
                     return Err(err("a primitive before START_TILE_BINNING".into()));
                 }
-                let r = rec.ok_or_else(|| err("a primitive before NV_SHADER_STATE".into()))?;
+                let shade = shading.ok_or_else(|| err("a primitive before NV_SHADER_STATE or GL_SHADER_STATE".into()))?;
                 let mode = p[1];
                 let length = u32_at(p, 2);
                 let max_index = if op == INDEXED_PRIMITIVE_LIST {
@@ -307,10 +472,23 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
                 if mode & 0x0f > 6 {
                     return Err(err(format!("primitive mode {}", mode & 0x0f)));
                 }
-                let vertices = bo(r.vertex_bo).map_err(err)?;
-                let end = u64::from(r.vertex_offset) + (u64::from(max_index) + 1) * u64::from(r.stride);
-                if end > u64::from(vertices.size) {
-                    return Err(err(format!("vertices up to index {max_index} end at {end}, past the vertex BO ({} bytes)", vertices.size)));
+                match shade {
+                    Shading::Nv(r) => {
+                        let vertices = bo(r.vertex_bo).map_err(err)?;
+                        let end = u64::from(r.vertex_offset) + (u64::from(max_index) + 1) * u64::from(r.stride);
+                        if end > u64::from(vertices.size) {
+                            return Err(err(format!("vertices up to index {max_index} end at {end}, past the vertex BO ({} bytes)", vertices.size)));
+                        }
+                    }
+                    Shading::Gl(r) => {
+                        for (k, a) in r.attrs.iter().enumerate() {
+                            let vertices = bo(a.bo).map_err(err)?;
+                            let end = u64::from(a.offset) + u64::from(max_index) * u64::from(a.stride) + u64::from(a.size);
+                            if end > u64::from(vertices.size) {
+                                return Err(err(format!("attribute {k} up to index {max_index} ends at {end}, past BO {} ({} bytes)", a.bo, vertices.size)));
+                            }
+                        }
+                    }
                 }
                 primitives += 1;
             }
@@ -406,6 +584,65 @@ pub fn triangle_bcl(width: u32, height: u32, index_bo: u32, max_index: u32) -> V
     cl.0
 }
 
+/// The client side of step 3a: the bin control list of one triangle with
+/// GL shader state (GL record 0, `attrs` attribute arrays) and the 8-bit
+/// indices of BO `index_bo`, with Mesa vc4's viewport: the offset at the
+/// centre, the clipper's XY scale half the surface in 12.4 fixed point
+/// (Y negative: Y up in clip space), Z from -1..1 to 0..1.
+pub fn gl_triangle_bcl(width: u32, height: u32, index_bo: u32, max_index: u32, attrs: u32) -> Vec<u8> {
+    let (tx, ty) = tiles(width, height);
+    let mut cl = Cl::default();
+    cl.u8(TILE_BINNING_MODE_CONFIG).u32(0).u32(0).u32(0).u8(tx as u8).u8(ty as u8).u8(0);
+    cl.u8(START_TILE_BINNING);
+    cl.u8(PRIMITIVE_LIST_FORMAT).u8(0x32);
+    cl.u8(CLIP_WINDOW).u16(0).u16(0).u16(width as u16).u16(height as u16);
+    cl.u8(CONFIGURATION_BITS).u8(0x03).u8(0x00).u8(0x02);
+    cl.u8(VIEWPORT_OFFSET).u16((width * 8) as u16).u16((height * 8) as u16);
+    cl.u8(CLIPPER_XY_SCALING).f32(width as f32 * 8.0).f32(-(height as f32) * 8.0);
+    cl.u8(CLIPPER_Z_SCALING).f32(0.5).f32(0.5);
+    cl.u8(GL_SHADER_STATE).u32(attrs % 8);
+    cl.u8(GEM_HANDLES).u32(index_bo).u32(0);
+    cl.u8(INDEXED_PRIMITIVE_LIST).u8(0x04).u32(3).u32(0).u32(max_index);
+    cl.u8(FLUSH_ALL);
+    cl.0
+}
+
+/// Shaded coordinates and screen position of a point (x, y) in pixels,
+/// as a pass-through coordinate and vertex shader hand them on: the
+/// coordinate shader's output Xc Yc Zc Wc, then (both shaders) Xs/Ys
+/// packed as 12.4 fixed point relative to the viewport centre, Zs, 1/Wc.
+pub fn gl_vertex(width: u32, height: u32, x: u32, y: u32) -> [u32; 7] {
+    let xc = 2.0 * x as f32 / width as f32 - 1.0;
+    let yc = 1.0 - 2.0 * y as f32 / height as f32;
+    let xs = ((x as i32 - (width / 2) as i32) * 16) as i16 as u16;
+    let ys = ((y as i32 - (height / 2) as i32) * 16) as i16 as u16;
+    [xc.to_bits(), yc.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), u32::from(xs) | (u32::from(ys) << 16), 0.5f32.to_bits(), 1.0f32.to_bits()]
+}
+
+/// The GL record of the step 3a triangle: fragment shader BO `fs`, vertex
+/// and coordinate shader BOs `vs`, `cs`, one vertex BO with 28-byte
+/// vertices (gl_vertex()): attribute 0 is the clip coordinates (16 bytes,
+/// coordinate shader only), attribute 1 the screen position (12 bytes,
+/// both shaders).
+pub fn gl_triangle_rec(fs: u32, vs: u32, cs: u32, vertices: u32, colour: u32) -> GlShaderRec {
+    GlShaderRec {
+        flags: GL_REC_SINGLE_THREAD | GL_REC_CLIPPED,
+        fs_varyings: 0,
+        fs_bo: fs,
+        fs_uniforms: vec![colour],
+        vs_bo: vs,
+        vs_uniforms: vec![],
+        vs_attrs: 0b10,
+        cs_bo: cs,
+        cs_uniforms: vec![],
+        cs_attrs: 0b11,
+        attrs: vec![
+            GlAttr { bo: vertices, offset: 0, size: 16, stride: 28, vs_vpm_offset: 0, cs_vpm_offset: 0 },
+            GlAttr { bo: vertices, offset: 16, size: 12, stride: 28, vs_vpm_offset: 0, cs_vpm_offset: 16 },
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,7 +674,126 @@ mod tests {
 
     fn run(bcl: &[u8], recs: &[NvShaderRec], f: &Fixture) -> Result<Validated, String> {
         let bos = bos(f);
-        validate(&BinJob { bcl, recs, bos: &bos, width: 256, height: 256 }, &LAYOUT)
+        validate(&BinJob { bcl, recs, gl_recs: &[], bos: &bos, width: 256, height: 256 }, &LAYOUT)
+    }
+
+    struct GlFixture {
+        fs: Vec<u8>,
+        vs: Vec<u8>,
+        cs: Vec<u8>,
+        indices: Vec<u8>,
+        vertices: Vec<u8>,
+    }
+
+    fn gl_fixture() -> GlFixture {
+        let mut vertices = Vec::new();
+        for (x, y) in [(128, 32), (32, 224), (224, 224)] {
+            for w in gl_vertex(256, 256, x, y) {
+                vertices.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        GlFixture {
+            fs: qpu::bytes(&qpu::FLAT_COLOUR),
+            vs: qpu::bytes(&qpu::pass_through(3)),
+            cs: qpu::bytes(&qpu::pass_through(7)),
+            indices: vec![0, 1, 2, 0],
+            vertices,
+        }
+    }
+
+    // BOs: 0 fs, 1 indices, 2 vertices, 3 vs, 4 cs.
+    fn gl_bos(f: &GlFixture) -> Vec<Bo<'_>> {
+        let shader = |code: &[u8], kind| qpu::validate_kind(code, kind).ok();
+        vec![
+            Bo { bus: 0xc100_0000, size: f.fs.len() as u32, data: &f.fs, shader: shader(&f.fs, qpu::Kind::Fragment) },
+            Bo { bus: 0xc200_0000, size: f.indices.len() as u32, data: &f.indices, shader: None },
+            Bo { bus: 0xc300_0000, size: f.vertices.len() as u32, data: &f.vertices, shader: None },
+            Bo { bus: 0xc110_0000, size: f.vs.len() as u32, data: &f.vs, shader: shader(&f.vs, qpu::Kind::Vertex) },
+            Bo { bus: 0xc120_0000, size: f.cs.len() as u32, data: &f.cs, shader: shader(&f.cs, qpu::Kind::Vertex) },
+        ]
+    }
+
+    fn gl_run(bcl: &[u8], gl_recs: &[GlShaderRec], f: &GlFixture) -> Result<Validated, String> {
+        let bos = gl_bos(f);
+        validate(&BinJob { bcl, recs: &[], gl_recs, bos: &bos, width: 256, height: 256 }, &LAYOUT)
+    }
+
+    #[test]
+    fn the_gl_triangle_passes_with_real_addresses() {
+        let f = gl_fixture();
+        let v = gl_run(&gl_triangle_bcl(256, 256, 1, 2, 2), &[gl_triangle_rec(0, 3, 4, 2, 0xff00_ff00)], &f).unwrap();
+        assert_eq!(v.primitives, 1);
+        let gs = v.bcl.iter().position(|&b| b == GL_SHADER_STATE).unwrap();
+        assert_eq!(u32_at(&v.bcl, gs + 1), LAYOUT.recs | 2);
+        // 36 + 2 x 8 bytes, padded to 64.
+        assert_eq!(v.recs.len(), 64);
+        assert_eq!(u16_at(&v.recs, 0), GL_REC_SINGLE_THREAD | GL_REC_CLIPPED);
+        assert_eq!(&v.recs[2..4], &[1, 0]);
+        assert_eq!(u32_at(&v.recs, 4), 0xc100_0000);
+        assert_eq!(u32_at(&v.recs, 8), LAYOUT.uniforms);
+        // Vertex shader: attribute 1, 12 bytes; coordinate shader: both, 28.
+        assert_eq!(&v.recs[12..16], &[0, 0, 0b10, 12]);
+        assert_eq!(u32_at(&v.recs, 16), 0xc110_0000);
+        assert_eq!(&v.recs[24..28], &[0, 0, 0b11, 28]);
+        assert_eq!(u32_at(&v.recs, 28), 0xc120_0000);
+        // Attribute records: address, size - 1, stride, VPM offsets.
+        assert_eq!(u32_at(&v.recs, 36), 0xc300_0000);
+        assert_eq!(&v.recs[40..44], &[15, 28, 0, 0]);
+        assert_eq!(u32_at(&v.recs, 44), 0xc300_0010);
+        assert_eq!(&v.recs[48..52], &[11, 28, 0, 16]);
+        assert_eq!(v.uniforms, vec![0xff00_ff00]);
+    }
+
+    #[test]
+    fn gl_records_are_checked() {
+        let f = gl_fixture();
+        let bcl = gl_triangle_bcl(256, 256, 1, 2, 2);
+        let rec = || gl_triangle_rec(0, 3, 4, 2, 0);
+        let bad = |change: &dyn Fn(&mut GlShaderRec), why: &str| {
+            let mut r = rec();
+            change(&mut r);
+            let e = gl_run(&bcl, &[r], &f).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        };
+        // A fragment shader where a vertex shader belongs, and back.
+        bad(&|r| r.vs_bo = 0, "checked as a Fragment");
+        bad(&|r| r.fs_bo = 4, "checked as a Vertex");
+        // A BO that is no shader at all.
+        bad(&|r| r.cs_bo = 2, "did not pass");
+        bad(&|r| r.fs_uniforms.clear(), "uniforms");
+        bad(&|r| r.flags |= 1 << 1, "flags");
+        bad(&|r| r.cs_attrs = 0b100, "selects");
+        bad(&|r| r.attrs[1].cs_vpm_offset = 20, "VPM offset");
+        bad(&|r| r.attrs[0].size = 0, "1 to 64");
+        bad(&|r| r.attrs[1].offset = 80, "past BO");
+        // The third vertex ends at 3 x 28 = 84; an offset of 4 moves
+        // attribute 1 of index 2 past it.
+        bad(&|r| r.attrs[1].offset = 20, "past BO 2");
+        // The attribute count in the packet must match the record.
+        let e = gl_run(&gl_triangle_bcl(256, 256, 1, 2, 3), &[rec()], &f).unwrap_err();
+        assert!(e.contains("attribute arrays"), "{e}");
+        // Extended records and high bits are rejected.
+        let mut b = bcl.clone();
+        let gs = b.iter().position(|&x| x == GL_SHADER_STATE).unwrap();
+        b[gs + 1] |= 1 << 3;
+        assert!(gl_run(&b, &[rec()], &f).unwrap_err().contains("extended"));
+        b[gs + 1] = 2;
+        b[gs + 2] = 1;
+        assert!(gl_run(&b, &[rec()], &f).unwrap_err().contains("low four bits"));
+        // No GL record for the packet.
+        assert!(gl_run(&bcl, &[], &f).unwrap_err().contains("GL records"));
+        // A maximum index past the vertices.
+        assert!(gl_run(&gl_triangle_bcl(256, 256, 1, 3, 2), &[rec()], &f).unwrap_err().contains("past BO"));
+    }
+
+    #[test]
+    fn gl_vertex_matches_the_nv_screen_position() {
+        // Xs/Ys relative to the centre, which VIEWPORT_OFFSET adds back.
+        let v = gl_vertex(256, 256, 32, 224);
+        assert_eq!(v[4] & 0xffff, ((32i32 - 128) * 16) as i16 as u16 as u32);
+        assert_eq!(v[4] >> 16, ((224i32 - 128) * 16) as i16 as u16 as u32);
+        assert_eq!(f32::from_bits(v[0]), -0.75);
+        assert_eq!(f32::from_bits(v[1]), -0.75);
     }
 
     #[test]
