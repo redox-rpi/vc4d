@@ -19,8 +19,12 @@
 //   maximum index; the vertices up to that index lie in the vertex BO; a
 //   shader record names a shader BO that passed the shader check, with
 //   exactly as many uniforms as the shader reads.
-// - Branches, semaphores, a second START_TILE_BINNING and every packet
-//   not in the table are rejected; the list must end with a flush.
+// - Branches, a second START_TILE_BINNING and every packet not in the
+//   table are rejected; the list must end with a flush. Linux's lists end
+//   with INCREMENT_SEMAPHORE and FLUSH, so the render list can wait for
+//   the bin job; the daemon starts the render job only after the bin job
+//   flushed, so it accepts that semaphore only right before the final
+//   flush and drops it from its copy (step 3b).
 //
 // This subset knows the packets of a flat-shaded triangle with shaded
 // vertices (NV_SHADER_STATE, "no vertex shading": the client gives
@@ -40,6 +44,7 @@ pub const NOP: u8 = 1;
 pub const FLUSH: u8 = 4;
 pub const FLUSH_ALL: u8 = 5;
 pub const START_TILE_BINNING: u8 = 6;
+pub const INCREMENT_SEMAPHORE: u8 = 7;
 pub const BRANCH: u8 = 16;
 pub const BRANCH_TO_SUB_LIST: u8 = 17;
 pub const STORE_MS_TILE_BUFFER: u8 = 24;
@@ -103,7 +108,7 @@ pub const GL_ATTR_BYTES: u32 = 8;
 /// The packets this subset knows, with their size, opcode included.
 fn packet_size(op: u8) -> Option<usize> {
     Some(match op {
-        NOP | FLUSH | FLUSH_ALL | START_TILE_BINNING => 1,
+        NOP | FLUSH | FLUSH_ALL | START_TILE_BINNING | INCREMENT_SEMAPHORE => 1,
         INDEXED_PRIMITIVE_LIST => 14,
         GL_ARRAY_PRIMITIVE => 10,
         PRIMITIVE_LIST_FORMAT => 2,
@@ -140,6 +145,7 @@ pub struct NvShaderRec {
 }
 
 /// An attribute array of a GL shader record, as the client hands it over.
+#[derive(Debug)]
 pub struct GlAttr {
     pub bo: u32,
     pub offset: u32,
@@ -155,6 +161,7 @@ pub struct GlAttr {
 /// A GL shader record as the client hands it over: BO indices, not
 /// addresses. `vs_attrs` and `cs_attrs` select the attribute arrays each
 /// shader reads (bit n for `attrs[n]`).
+#[derive(Debug)]
 pub struct GlShaderRec {
     pub flags: u16,
     pub fs_varyings: u8,
@@ -237,6 +244,26 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 }
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+/// The low four bits of each GL_SHADER_STATE packet of a bin control
+/// list, in order (attribute count, 0 for 8; the extended-record bit): what
+/// the daemon needs to cut Linux's shader record stream into records
+/// (uapi.rs) before the check. Stops at the first unknown or cut-off
+/// packet; validate() rejects that list anyway.
+pub fn gl_shader_states(bcl: &[u8]) -> Vec<u32> {
+    let mut states = Vec::new();
+    let mut at = 0;
+    while let Some(&op) = bcl.get(at) {
+        let Some(size) = packet_size(op).filter(|size| at + size <= bcl.len()) else {
+            break;
+        };
+        if op == GL_SHADER_STATE {
+            states.push(u32_at(bcl, at + 1) & (GL_STATE_COUNT_MASK | GL_STATE_EXTENDED));
+        }
+        at += size;
+    }
+    states
 }
 
 /// Checks a client's bin job and returns the daemon's copy with real
@@ -365,6 +392,8 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
     let mut gl_states = 0usize;
     let mut last = None;
     let mut primitives = 0;
+    let mut packets = 0usize;
+    let mut semaphore: Option<usize> = None;
     while at < job.bcl.len() {
         let op = job.bcl[at];
         let size = packet_size(op).ok_or(format!("byte {at}: packet {op} is not allowed"))?;
@@ -403,6 +432,14 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
                 }
                 binning_started = true;
                 out.push(op);
+            }
+            INCREMENT_SEMAPHORE => {
+                if semaphore.is_some() {
+                    return Err(err("a second INCREMENT_SEMAPHORE".into()));
+                }
+                // Checked after the loop: only right before the final
+                // flush. Not copied.
+                semaphore = Some(packets);
             }
             GEM_HANDLES => {
                 let h = [u32_at(p, 1), u32_at(p, 5)];
@@ -497,7 +534,11 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
         if op != GEM_HANDLES {
             last = Some(op);
         }
+        packets += 1;
         at += size;
+    }
+    if semaphore.is_some_and(|n| n + 2 != packets) {
+        return Err("INCREMENT_SEMAPHORE only right before the final flush".into());
     }
     if !binning_started {
         return Err("no START_TILE_BINNING".into());
@@ -907,5 +948,37 @@ mod tests {
         // Step 1's list: no branches.
         let clear = render_list(0xc000_1000, 256, 256, 0, None);
         assert_eq!(clear.len(), 14 + 11 + 3 + 7 + 16 * 4);
+    }
+    #[test]
+    fn increment_semaphore_only_before_the_final_flush() {
+        let f = gl_fixture();
+        let rec = gl_triangle_rec(0, 3, 4, 2, 0xff00_ff00);
+        let bcl = gl_triangle_bcl(256, 256, 1, 2, 2);
+        let n = bcl.len();
+        // Linux's end: INCREMENT_SEMAPHORE, FLUSH. Dropped from the copy.
+        let mut linux = bcl.clone();
+        linux.insert(n - 1, INCREMENT_SEMAPHORE);
+        let v = gl_run(&linux, std::slice::from_ref(&rec), &f).unwrap();
+        assert_eq!(v.bcl, gl_run(&bcl, std::slice::from_ref(&rec), &f).unwrap().bcl);
+        // Anywhere else, or twice: rejected.
+        let mut early = bcl.clone();
+        early.insert(n - 15, INCREMENT_SEMAPHORE);
+        assert!(gl_run(&early, std::slice::from_ref(&rec), &f).unwrap_err().contains("right before the final flush"));
+        let mut twice = linux.clone();
+        twice.insert(n - 1, INCREMENT_SEMAPHORE);
+        assert!(gl_run(&twice, std::slice::from_ref(&rec), &f).unwrap_err().contains("second INCREMENT_SEMAPHORE"));
+        let mut last = bcl.clone();
+        last.push(INCREMENT_SEMAPHORE);
+        assert!(gl_run(&last, std::slice::from_ref(&rec), &f).is_err());
+    }
+
+    #[test]
+    fn gl_shader_states_in_order() {
+        let mut bcl = gl_triangle_bcl(256, 256, 1, 2, 2);
+        assert_eq!(gl_shader_states(&bcl), vec![2]);
+        bcl.pop();
+        bcl.extend_from_slice(&[GL_SHADER_STATE, 0x08, 0, 0, 0, GL_SHADER_STATE, 0xf3, 0xff, 0, 0, FLUSH]);
+        assert_eq!(gl_shader_states(&bcl), vec![2, 8, 3]);
+        assert_eq!(gl_shader_states(&[GL_SHADER_STATE, 1, 0]), Vec::<u32>::new());
     }
 }
