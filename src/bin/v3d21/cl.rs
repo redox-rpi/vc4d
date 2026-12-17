@@ -57,7 +57,13 @@ pub const GL_SHADER_STATE: u8 = 64;
 pub const NV_SHADER_STATE: u8 = 65;
 pub const CONFIGURATION_BITS: u8 = 96;
 pub const CLIP_WINDOW: u8 = 102;
+pub const FLAT_SHADE_FLAGS: u8 = 97;
+pub const POINT_SIZE: u8 = 98;
+pub const LINE_WIDTH: u8 = 99;
+pub const RHT_X_BOUNDARY: u8 = 100;
+pub const DEPTH_OFFSET: u8 = 101;
 pub const VIEWPORT_OFFSET: u8 = 103;
+pub const Z_CLIPPING: u8 = 104;
 pub const CLIPPER_XY_SCALING: u8 = 105;
 pub const CLIPPER_Z_SCALING: u8 = 106;
 pub const TILE_BINNING_MODE_CONFIG: u8 = 112;
@@ -69,7 +75,12 @@ pub const GEM_HANDLES: u8 = 254;
 
 pub const LOADSTORE_TILE_BUFFER_NONE: u16 = 0;
 pub const RENDER_CONFIG_FORMAT_RGBA8888: u16 = 1 << 2;
+pub const RENDER_CONFIG_FORMAT_BGR565: u16 = 2 << 2;
+const RENDER_CONFIG_FORMAT_MASK: u16 = 3 << 2;
 pub const RENDER_CONFIG_MEMORY_FORMAT_LINEAR: u16 = 0;
+pub const RENDER_CONFIG_MEMORY_FORMAT_T: u16 = 1 << 6;
+pub const RENDER_CONFIG_MEMORY_FORMAT_LT: u16 = 2 << 6;
+const RENDER_CONFIG_MEMORY_FORMAT_MASK: u16 = 3 << 6;
 // TILE_BINNING_MODE_CONFIG flags
 const BIN_CONFIG_MS_MODE_4X: u8 = 1 << 0;
 const BIN_CONFIG_TILE_BUFFER_64BIT: u8 = 1 << 1;
@@ -115,6 +126,10 @@ fn packet_size(op: u8) -> Option<usize> {
         NV_SHADER_STATE | GL_SHADER_STATE => 5,
         CLIPPER_XY_SCALING | CLIPPER_Z_SCALING => 9,
         CONFIGURATION_BITS => 4,
+        // Plain state, copied as Linux's vc4_validate.c does.
+        FLAT_SHADE_FLAGS | POINT_SIZE | LINE_WIDTH | DEPTH_OFFSET => 5,
+        RHT_X_BOUNDARY => 3,
+        Z_CLIPPING => 9,
         CLIP_WINDOW => 9,
         VIEWPORT_OFFSET => 5,
         TILE_BINNING_MODE_CONFIG => 16,
@@ -571,18 +586,42 @@ impl Cl {
     }
 }
 
+/// The bytes a render target of `width` x `height` with the render
+/// config `bits` (format and memory format) covers, as Linux's
+/// vc4_check_tex_size(): RGBA8888 (4 bytes a pixel) or BGR565 (2), linear,
+/// T (4 KiB tiles of 8x8 microtiles) or LT (microtiles); a microtile is
+/// 4x4 pixels at 4 bytes and 8x4 at 2. Err for anything else.
+pub fn render_surface(bits: u16, width: u32, height: u32) -> Result<u64, String> {
+    if bits & !(RENDER_CONFIG_FORMAT_MASK | RENDER_CONFIG_MEMORY_FORMAT_MASK) != 0 {
+        return Err(format!("render config bits {bits:#x}: only format and memory format"));
+    }
+    let (cpp, utile_w, utile_h) = match bits & RENDER_CONFIG_FORMAT_MASK {
+        RENDER_CONFIG_FORMAT_RGBA8888 => (4u64, 4u64, 4u64),
+        RENDER_CONFIG_FORMAT_BGR565 => (2, 8, 4),
+        f => return Err(format!("render format {}: RGBA8888 or BGR565", f >> 2)),
+    };
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (aligned_w, aligned_h) = match bits & RENDER_CONFIG_MEMORY_FORMAT_MASK {
+        RENDER_CONFIG_MEMORY_FORMAT_LINEAR => (w.next_multiple_of(utile_w), h),
+        RENDER_CONFIG_MEMORY_FORMAT_T => (w.next_multiple_of(utile_w * 8), h.next_multiple_of(utile_h * 8)),
+        RENDER_CONFIG_MEMORY_FORMAT_LT => (w.next_multiple_of(utile_w), h.next_multiple_of(utile_h)),
+        m => return Err(format!("memory format {}: linear, T or LT", m >> 6)),
+    };
+    Ok(aligned_w * cpp * aligned_h)
+}
+
 /// The render control list for a job: clear to `colour`, then per tile
 /// the binned list (when `tile_alloc` is set: BRANCH_TO_SUB_LIST into the
 /// tile's initial block) and a store of the tile into the linear RGBA8888
 /// surface at `fb`. As vc4_create_rcl().
-pub fn render_list(fb: u32, width: u32, height: u32, colour: u32, tile_alloc: Option<u32>) -> Vec<u8> {
+pub fn render_list(fb: u32, bits: u16, width: u32, height: u32, colour: u32, tile_alloc: Option<u32>) -> Vec<u8> {
     let mut cl = Cl::default();
     cl.u8(CLEAR_COLORS).u32(colour).u32(colour).u32(0).u8(0);
     cl.u8(TILE_RENDERING_MODE_CONFIG)
         .u32(fb)
         .u16(width as u16)
         .u16(height as u16)
-        .u16(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_LINEAR);
+        .u16(bits);
     // "The tile buffer gets cleared when the previous tile is stored. If
     // the clear values changed between frames, then the tile buffer has
     // stale clear values in it, so we have to do a store in None mode (no
@@ -688,6 +727,21 @@ pub fn gl_triangle_rec(fs: u32, vs: u32, cs: u32, vertices: u32, colour: u32) ->
 mod tests {
     use super::*;
     use crate::qpu;
+
+    #[test]
+    fn render_surfaces_as_linux() {
+        // Mesa's 64x64 RGBA8888 T-format target (Pi test 991): one 64x64 area.
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_T, 64, 64), Ok(64 * 64 * 4));
+        // T rounds up to 32x32 pixel tiles at 4 bytes, 64x32 at 2.
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_T, 33, 1), Ok(64 * 32 * 4));
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_BGR565 | RENDER_CONFIG_MEMORY_FORMAT_T, 65, 33), Ok(128 * 64 * 2));
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_LT, 5, 5), Ok(8 * 8 * 4));
+        assert_eq!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888, 5, 5), Ok(8 * 5 * 4));
+        // BGR565 dithered, a fourth memory format, other bits: refused.
+        assert!(render_surface(0, 64, 64).is_err());
+        assert!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | 3 << 6, 64, 64).is_err());
+        assert!(render_surface(RENDER_CONFIG_FORMAT_RGBA8888 | 1 << 8, 64, 64).is_err());
+    }
 
     struct Fixture {
         shader: Vec<u8>,
@@ -939,14 +993,14 @@ mod tests {
 
     #[test]
     fn render_list_branches_per_tile() {
-        let rcl = render_list(0xc000_1000, 128, 64, 0xff00_0000, Some(0xc500_0000));
+        let rcl = render_list(0xc000_1000, RENDER_CONFIG_FORMAT_RGBA8888, 128, 64, 0xff00_0000, Some(0xc500_0000));
         // clear 14 + config 11 + None store 3 + 7 + 2 tiles x (3 + 5 + 1)
         assert_eq!(rcl.len(), 14 + 11 + 3 + 7 + 2 * 9);
         assert_eq!(*rcl.last().unwrap(), STORE_MS_TILE_BUFFER_AND_EOF);
         let b = rcl.iter().rposition(|&x| x == BRANCH_TO_SUB_LIST).unwrap();
         assert_eq!(u32_at(&rcl, b + 1), 0xc500_0000 + TILE_ALLOC_INIT_BYTES);
         // Step 1's list: no branches.
-        let clear = render_list(0xc000_1000, 256, 256, 0, None);
+        let clear = render_list(0xc000_1000, RENDER_CONFIG_FORMAT_RGBA8888, 256, 256, 0, None);
         assert_eq!(clear.len(), 14 + 11 + 3 + 7 + 16 * 4);
     }
     #[test]

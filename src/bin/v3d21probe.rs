@@ -137,7 +137,7 @@ fn clear_job(v3d: &Regs, width: u32, height: u32, colour: u32) -> bool {
     };
     fb.iter_mut().for_each(|p| *p = POISON);
     let fb_bus = RAM_BUS | fb.physical() as u32;
-    let rcl = cl::render_list(fb_bus, width, height, colour, None);
+    let rcl = cl::render_list(fb_bus, cl::RENDER_CONFIG_FORMAT_RGBA8888, width, height, colour, None);
     let mut cl = match Dma::<[u8]>::zeroed_slice(rcl.len()) {
         Ok(dma) => unsafe { dma.assume_init() },
         Err(err) => {
@@ -469,7 +469,7 @@ fn triangle_job(v3d: &Regs, width: u32, height: u32, colour: u32, gl: bool) -> b
     for (i, u) in v.uniforms.iter().enumerate() {
         unifs[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
     }
-    let rcl = cl::render_list(bus(&fb), width, height, colour, Some(layout.tile_alloc));
+    let rcl = cl::render_list(bus(&fb), cl::RENDER_CONFIG_FORMAT_RGBA8888, width, height, colour, Some(layout.tile_alloc));
     let (Some(mut bcl), Some(mut rcl_bo)) = (bo(v.bcl.len(), "the bin list"), bo(rcl.len(), "the render list")) else {
         return false;
     };
