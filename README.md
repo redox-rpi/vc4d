@@ -48,17 +48,19 @@ redox-rpi cookbook.
 
 The parts without Redox dependencies are crates that build and test on any
 host with stable Rust: `hvs/` (HVS registers, display lists, scaler),
-`edid/` (EDID parser), `mode/` (pixel valve and HDMI timing) and `ddcci/`
-(DDC/CI messages for `ddc`).
+`edid/` (EDID parser), `mode/` (pixel valve and HDMI timing), `ddcci/`
+(DDC/CI messages for `ddc`) and `v3d/` (v3dd's binary interface and its
+V3D address allocator).
 
 ```
 cd hvs && cargo test
 cd edid && cargo test
 cd mode && cargo test
 cd ddcci && cargo test
+cd v3d && cargo test
 ```
 
-CI runs the `hvs` and `edid` tests and clippy on every push
+CI runs the tests of all five crates and clippy (report only) on every push
 (`.github/workflows/host-tests.yml`).
 
 ## License
