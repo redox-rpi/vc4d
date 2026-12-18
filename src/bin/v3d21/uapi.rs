@@ -24,7 +24,7 @@
 // (the client, v3d21client).
 
 use super::cl::{GL_ATTR_BYTES, GL_REC_BYTES, GlAttr, GlShaderRec};
-use super::qpu::Kind;
+use super::qpu::{Kind, ShaderInfo};
 
 /// Core DRM: GEM_CLOSE (struct drm_gem_close: handle, pad).
 // Core DRM ioctls, so libdrm (drmGetVersion, drmGetCap) and Mesa's
@@ -236,7 +236,7 @@ pub fn gl_recs_from_streams(
     states: &[u32],
     stream: &[u8],
     uniforms: &[u8],
-    uniforms_of: &dyn Fn(u32, Kind) -> Result<u32, String>,
+    shader_of: &dyn Fn(u32, Kind) -> Result<ShaderInfo, String>,
 ) -> Result<Vec<GlShaderRec>, String> {
     let mut recs = Vec::with_capacity(states.len());
     let (mut at, mut unif_at) = (0usize, 0usize);
@@ -265,22 +265,32 @@ pub fn gl_recs_from_streams(
                 return Err(err(format!("the {what} shader is at offset {}, shaders start at 0 of their BO", u32_at(p, o))));
             }
         }
-        let mut take = |bo: u32, kind: Kind, what: &str| -> Result<Vec<u32>, String> {
-            let n = uniforms_of(bo, kind).map_err(|why| err(format!("{what} shader BO {bo}: {why}")))? as usize;
-            let Some(u) = uniforms.get(unif_at..unif_at + 4 * n) else {
-                return Err(err(format!("{what} shader reads {n} uniforms, the uniform stream has {} bytes left", uniforms.len().saturating_sub(unif_at))));
+        // Linux's uniform stream: for each shader the texture BO index of
+        // each sample, then the uniforms.
+        let mut take = |bo: u32, kind: Kind, what: &str| -> Result<(Vec<u32>, Vec<u32>), String> {
+            let info = shader_of(bo, kind).map_err(|why| err(format!("{what} shader BO {bo}: {why}")))?;
+            let (t, n) = (info.samples().len(), info.uniforms as usize);
+            let Some(u) = uniforms.get(unif_at..unif_at + 4 * (t + n)) else {
+                return Err(err(format!(
+                    "{what} shader samples {t} textures and reads {n} uniforms, the uniform stream has {} bytes left",
+                    uniforms.len().saturating_sub(unif_at)
+                )));
             };
-            unif_at += 4 * n;
-            Ok(u.chunks_exact(4).map(|w| u32_at(w, 0)).collect())
+            unif_at += 4 * (t + n);
+            let words: Vec<u32> = u.chunks_exact(4).map(|w| u32_at(w, 0)).collect();
+            Ok((words[..t].to_vec(), words[t..].to_vec()))
         };
-        let fs_uniforms = take(reloc(0), Kind::Fragment, "fragment")?;
-        let vs_uniforms = take(reloc(1), Kind::Vertex, "vertex")?;
-        let cs_uniforms = take(reloc(2), Kind::Vertex, "coordinate")?;
+        let (fs_textures, fs_uniforms) = take(reloc(0), Kind::Fragment, "fragment")?;
+        let (vs_textures, vs_uniforms) = take(reloc(1), Kind::Vertex, "vertex")?;
+        let (cs_textures, cs_uniforms) = take(reloc(2), Kind::Vertex, "coordinate")?;
         recs.push(GlShaderRec {
             flags: u16_at(p, 0),
             fs_varyings: p[3],
             fs_bo: reloc(0),
             fs_uniforms,
+            fs_textures,
+            vs_textures,
+            cs_textures,
             vs_bo: reloc(1),
             vs_uniforms,
             vs_attrs: p[14],
@@ -332,8 +342,10 @@ pub fn gl_rec_to_streams(rec: &GlShaderRec, stream: &mut Vec<u8>, uniforms: &mut
         stream.extend_from_slice(&a.offset.to_le_bytes());
         stream.extend_from_slice(&[a.size - 1, a.stride, a.vs_vpm_offset, a.cs_vpm_offset]);
     }
-    for u in rec.fs_uniforms.iter().chain(&rec.vs_uniforms).chain(&rec.cs_uniforms) {
-        uniforms.extend_from_slice(&u.to_le_bytes());
+    for (textures, list) in [(&rec.fs_textures, &rec.fs_uniforms), (&rec.vs_textures, &rec.vs_uniforms), (&rec.cs_textures, &rec.cs_uniforms)] {
+        for u in textures.iter().chain(list) {
+            uniforms.extend_from_slice(&u.to_le_bytes());
+        }
     }
 }
 
@@ -342,13 +354,14 @@ mod tests {
     use super::*;
     use crate::cl::gl_triangle_rec;
 
-    fn counts(bo: u32, kind: Kind) -> Result<u32, String> {
+    fn counts(bo: u32, kind: Kind) -> Result<ShaderInfo, String> {
         // BOs of the step 3a triangle: 0 fs (1 uniform), 3 vs, 4 cs.
-        match (bo, kind) {
-            (0, Kind::Fragment) => Ok(1),
-            (3 | 4, Kind::Vertex) => Ok(0),
-            _ => Err("no checked shader of that kind".into()),
-        }
+        let code = match (bo, kind) {
+            (0, Kind::Fragment) => crate::qpu::bytes(&crate::qpu::FLAT_COLOUR),
+            (3 | 4, Kind::Vertex) => crate::qpu::bytes(&crate::qpu::pass_through(4)),
+            _ => return Err("no checked shader of that kind".into()),
+        };
+        crate::qpu::validate_kind(&code, kind)
     }
 
     #[test]
