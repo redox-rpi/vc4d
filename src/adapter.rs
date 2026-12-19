@@ -249,6 +249,9 @@ impl Vc4Adapter {
         planes
             .into_iter()
             .filter_map(|mut p| {
+                if (sw, sh) == (cw, ch) && p.yuv.is_none() {
+                    return Some(p);
+                }
                 let (shown_w, shown_h) = p.shown_size();
                 let sx = |v: u32| (u64::from(v) * u64::from(cw) / u64::from(sw)) as u32;
                 let sy = |v: u32| (u64::from(v) * u64::from(ch) / u64::from(sh)) as u32;
