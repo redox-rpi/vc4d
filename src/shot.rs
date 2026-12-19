@@ -34,34 +34,55 @@ unsafe impl Send for ShotPlane {}
 /// The planes of the current display list, bottom first.
 pub type Shown = Arc<Mutex<Vec<ShotPlane>>>;
 
-/// One pixel of a YUV plane as red, green, blue.
-///
-/// # Safety
-/// The pixel must be inside the plane, whose colour planes are in the same
-/// buffer as its luma (Vc4Adapter::place_yuv).
-unsafe fn yuv_pixel(shot: &ShotPlane, yuv: Yuv, x: usize, y: usize) -> [u8; 3] {
-    let p = shot.plane;
-    let at = |bus: u32, offset: usize| unsafe {
-        let start = shot.pixels.offset(bus as isize - p.bus as isize);
-        f32::from(start.add(offset).read_volatile())
-    };
-    let luma = at(p.bus, y * p.pitch as usize + x);
-    let (cb, cr) = match yuv.chroma {
-        Chroma::Planar { cb, cr, pitch } => {
-            let offset = y / 2 * pitch as usize + x / 2;
-            (at(cb, offset), at(cr, offset))
-        }
-        Chroma::Interleaved { cbcr, pitch } => {
-            let offset = y / 2 * pitch as usize + x / 2 * 2;
-            (at(cbcr, offset), at(cbcr, offset + 1))
-        }
-    };
-    let (l, cb, cr) = (1.164 * (luma - 16.0), cb - 128.0, cr - 128.0);
-    let rgb = match yuv.matrix {
-        Matrix::Bt601 => [l + 1.596 * cr, l - 0.392 * cb - 0.813 * cr, l + 2.017 * cb],
-        Matrix::Bt709 => [l + 1.793 * cr, l - 0.213 * cb - 0.533 * cr, l + 2.112 * cb],
-    };
-    rgb.map(|c| (c + 0.5) as u8)
+/// A YUV plane's pixels in normal memory. The display buffer is uncached:
+/// reading it byte by byte took over a minute for one 720p frame on the 3B+.
+struct YuvCopy {
+    plane: Plane,
+    matrix: Matrix,
+    luma: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
+impl YuvCopy {
+    /// # Safety
+    /// The plane's colour planes must be in the same buffer as its luma
+    /// (Vc4Adapter::place_yuv), which `shot` keeps alive.
+    unsafe fn new(shot: &ShotPlane, yuv: Yuv) -> Self {
+        let plane = shot.plane;
+        let (w, h) = (plane.width as usize, plane.height as usize);
+        let rows = |bus: u32, pitch: u32, width: usize, height: usize| {
+            let mut out = vec![0u8; width * height];
+            let start = unsafe { shot.pixels.offset(bus as isize - plane.bus as isize) };
+            for (y, row) in out.chunks_exact_mut(width).enumerate() {
+                unsafe { start.add(y * pitch as usize).copy_to_nonoverlapping(row.as_mut_ptr(), width) };
+            }
+            out
+        };
+        let luma = rows(plane.bus, plane.pitch, w, h);
+        let (cb, cr) = match yuv.chroma {
+            Chroma::Planar { cb, cr, pitch } => (rows(cb, pitch, w / 2, h / 2), rows(cr, pitch, w / 2, h / 2)),
+            Chroma::Interleaved { cbcr, pitch } => {
+                let pairs = rows(cbcr, pitch, w, h / 2);
+                (pairs.iter().step_by(2).copied().collect(), pairs.iter().skip(1).step_by(2).copied().collect())
+            }
+        };
+        Self { plane, matrix: yuv.matrix, luma, cb, cr }
+    }
+
+    /// One pixel as red, green, blue.
+    fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let width = self.plane.width as usize;
+        let colour = y / 2 * (width / 2) + x / 2;
+        let l = 1.164 * (f32::from(self.luma[y * width + x]) - 16.0);
+        let cb = f32::from(self.cb[colour]) - 128.0;
+        let cr = f32::from(self.cr[colour]) - 128.0;
+        let rgb = match self.matrix {
+            Matrix::Bt601 => [l + 1.596 * cr, l - 0.392 * cb - 0.813 * cr, l + 2.017 * cb],
+            Matrix::Bt709 => [l + 1.793 * cr, l - 0.213 * cb - 0.533 * cr, l + 2.112 * cb],
+        };
+        rgb.map(|c| (c + 0.5) as u8)
+    }
 }
 
 /// Writes the planes, composed (per-pixel alpha where the plane has it),
@@ -71,6 +92,7 @@ pub fn write(path: &str, width: usize, height: usize, planes: &[ShotPlane]) -> s
     for shot in planes {
         let p = shot.plane;
         let (shown_w, shown_h) = p.shown_size();
+        let yuv = p.yuv.map(|yuv| unsafe { YuvCopy::new(shot, yuv) });
         for row in 0..(shown_h as usize).min(height.saturating_sub(p.y as usize)) {
             let y = p.y as usize + row;
             for col in 0..(shown_w as usize).min(width.saturating_sub(p.x as usize)) {
@@ -78,8 +100,8 @@ pub fn write(path: &str, width: usize, height: usize, planes: &[ShotPlane]) -> s
                 // The nearest source pixel; the HVS filters a scaled plane.
                 let sx = col * p.width as usize / shown_w as usize;
                 let sy = row * p.height as usize / shown_h as usize;
-                let (src, alpha) = match p.yuv {
-                    Some(yuv) => (unsafe { yuv_pixel(shot, yuv, sx, sy) }, 255),
+                let (src, alpha) = match &yuv {
+                    Some(yuv) => (yuv.pixel(sx, sy), 255),
                     None => {
                         let at = sy * p.pitch as usize + sx * 4;
                         let pixel = unsafe { shot.pixels.add(at).cast::<u32>().read_unaligned() };
