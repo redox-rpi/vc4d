@@ -270,8 +270,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         })
         .filter(|&(w, h)| (64..=channel.width).contains(&w) && (64..=channel.height).contains(&h))
         .unwrap_or((channel.width, channel.height));
+    // For scaled planes: every plane with /etc/vc4d-mode, and video.
+    hvs.upload_kernel();
     if screen != (channel.width, channel.height) {
-        hvs.upload_kernel();
         println!(
             "vc4d: mode: {}x{} for clients, scaled to {}x{} (/etc/vc4d-mode)",
             screen.0, screen.1, channel.width, channel.height

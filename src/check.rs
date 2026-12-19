@@ -135,6 +135,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         height: height as u32,
         alpha: false,
         scale: None,
+        yuv: None,
     };
     let at = |x: u32, y: u32| Plane {
         bus: (cursor.physical() + ram_bus_offset) as u32,
@@ -145,6 +146,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         height: 64.min(channel.height - y),
         alpha: true,
         scale: None,
+        yuv: None,
     };
     let moves = [(16, 16), (channel.width / 2, channel.height / 2)];
 

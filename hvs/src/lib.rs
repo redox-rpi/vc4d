@@ -9,7 +9,8 @@
 //   and the format table (pixel format and order for XRGB/ARGB8888)
 // - vc4_hvs.c: HVS_BOOTLOADER_DLIST_END, the end word after the last plane
 //
-// Linear 32-bit RGB planes, unscaled or scaled; no YUV, no tiling. Both
+// Linear 32-bit RGB planes and 8-bit YUV 4:2:0 planes, unscaled or scaled;
+// no tiling. Both
 // the HVS of the BCM2835/6/7 and the HVS5 of the BCM2711 (`Gen`), whose
 // registers and lists differ in a few fields (vc4->is_vc5 in Linux).
 //
@@ -50,6 +51,14 @@ impl Gen {
         match self {
             Gen::Vc4 => (SCALER_DISPCTRLX_WIDTH, SCALER_DISPCTRLX_HEIGHT),
             Gen::Vc5 => (SCALER5_DISPCTRLX_WIDTH, SCALER5_DISPCTRLX_HEIGHT),
+        }
+    }
+
+    /// Bytes of line buffer memory as LBM words.
+    fn lbm_from_bytes(self, bytes: u32) -> u32 {
+        match self {
+            Gen::Vc4 => bytes.next_multiple_of(64) / 2,
+            Gen::Vc5 => bytes.next_multiple_of(128) / 4,
         }
     }
 
@@ -124,6 +133,8 @@ const SCALER_CTL0_SIZE: Field = Field(29, 24);
 const SCALER_CTL0_ORDER: Field = Field(14, 13);
 const SCALER_CTL0_UNITY: u32 = 1 << 4;
 const SCALER_CTL0_PIXEL_FORMAT: Field = Field(3, 0);
+const SCALER_CTL0_RGBA_EXPAND: Field = Field(12, 11);
+const SCALER_CTL0_RGBA_EXPAND_ROUND: u32 = 3;
 
 const SCALER_POS0_FIXED_ALPHA: Field = Field(31, 24);
 const SCALER_POS0_START_Y: Field = Field(23, 12);
@@ -159,6 +170,7 @@ const SCALER_POS1_SCL_HEIGHT: Field = Field(27, 16);
 const SCALER_POS1_SCL_WIDTH: Field = Field(11, 0);
 const SCALER_PPF_AGC: u32 = 1 << 30;
 const SCALER_PPF_SCALE: Field = Field(24, 8);
+const SCALER_PPF_IPHASE: Field = Field(6, 0);
 const SCALER_TPZ0_SCALE: Field = Field(28, 8);
 const SCALER_TPZ1_RECIP: Field = Field(15, 0);
 const SCALER_PPF_KERNEL_OFFSET: Field = Field(13, 0);
@@ -187,6 +199,14 @@ pub fn ppf_kernel() -> [u32; 11] {
         k[i] = if i < 6 { half[i] } else { half[10 - i] };
     }
     k
+}
+
+/// The HVS's line buffer memory in words (vc4_hvs_bind()).
+pub fn lbm_size(generation: Gen) -> u32 {
+    match generation {
+        Gen::Vc4 => 48 * 1024,
+        Gen::Vc5 => 60 * 1024,
+    }
 }
 
 /// How one axis of a plane is scaled (vc4_get_scaling_mode()).
@@ -233,11 +253,7 @@ pub fn lbm_words(generation: Gen, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
         return 0;
     }
     let pix_per_line = if scaling(src_w, dst_w) == Scaling::Tpz { dst_w } else { src_w };
-    let bytes = pix_per_line * if y == Scaling::Tpz { 8 } else { 16 };
-    match generation {
-        Gen::Vc4 => bytes.next_multiple_of(64) / 2,
-        Gen::Vc5 => bytes.next_multiple_of(128) / 4,
-    }
+    generation.lbm_from_bytes(pix_per_line * if y == Scaling::Tpz { 8 } else { 16 })
 }
 
 /// A plane shown at another size than its source: the size on the screen
@@ -250,6 +266,9 @@ pub struct Scale {
 }
 
 const HVS_PIXEL_FORMAT_RGBA8888: u32 = 7;
+const HVS_PIXEL_FORMAT_YCBCR_YUV420_3PLANE: u32 = 8;
+const HVS_PIXEL_FORMAT_YCBCR_YUV420_2PLANE: u32 = 9;
+const HVS_PIXEL_ORDER_XYCBCR: u32 = 0;
 const HVS_PIXEL_ORDER_ABGR: u32 = 3;
 /// XRGB/ARGB8888 on the HVS5 (pixel_order_hvs5).
 const HVS_PIXEL_ORDER_ARGB: u32 = 2;
@@ -275,7 +294,77 @@ impl Field {
     }
 }
 
-/// One unscaled plane of 32-bit pixels, already clipped to the screen.
+/// Where the colour samples of a YUV 4:2:0 picture are: one Cb and one Cr
+/// sample for every 2x2 pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chroma {
+    /// Two planes (YUV420, I420): bus addresses and their common pitch.
+    Planar { cb: u32, cr: u32, pitch: u32 },
+    /// One plane of Cb, Cr pairs (NV12).
+    Interleaved { cbcr: u32, pitch: u32 },
+}
+
+/// The YUV to RGB matrix; limited range (16 to 235) for both, as video has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+}
+
+impl Matrix {
+    /// The three conversion words (SCALER_CSC0/1/2_ITR_R_601_5, _709_3).
+    fn words(self) -> [u32; 3] {
+        match self {
+            Matrix::Bt601 => [0x00f0_0000, 0xe733_04a8, 0x0006_6604],
+            Matrix::Bt709 => [0x00f0_0000, 0xf277_84a8, 0x0007_2e1d],
+        }
+    }
+}
+
+/// What makes a plane a YUV 4:2:0 picture; `Plane::bus` and `pitch` are
+/// the Y samples then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Yuv {
+    pub chroma: Chroma,
+    pub matrix: Matrix,
+}
+
+/// A video frame on the screen: the visible part of the
+/// client's source and destination rectangles.
+#[derive(Debug, PartialEq)]
+pub struct Window {
+    /// First source pixel (even), size (even).
+    pub src: (u32, u32, u32, u32),
+    /// Position and size on the screen.
+    pub dst: (u32, u32, u32, u32),
+}
+
+/// Cuts a frame's rectangles to the screen, and the source by the same
+/// part, rounded down to whole 2x2 blocks of pixels.
+pub fn window(src: (u32, u32, u32, u32), dst: (i32, i32, u32, u32), screen: (u32, u32)) -> Option<Window> {
+    let axis = |src: u32, len: u32, at: i32, shown: u32, screen: u32| {
+        if shown == 0 || len == 0 {
+            return None;
+        }
+        let start = i64::from(at).max(0);
+        let end = (i64::from(at) + i64::from(shown)).min(i64::from(screen));
+        if end <= start {
+            return None;
+        }
+        // Destination pixels cut off at the start, and their source pixels.
+        let part = |n: i64| (n * i64::from(len) / i64::from(shown)) as u32;
+        let skip = part(start - i64::from(at)) & !1;
+        let first = (src & !1) + skip;
+        let count = part(end - start) & !1;
+        (count >= 2).then_some((first, count, start as u32, (end - start) as u32))
+    };
+    let (sx, sw, dx, dw) = axis(src.0, src.2, dst.0, dst.2, screen.0)?;
+    let (sy, sh, dy, dh) = axis(src.1, src.3, dst.1, dst.3, screen.1)?;
+    Some(Window { src: (sx, sy, sw, sh), dst: (dx, dy, dw, dh) })
+}
+
+/// One plane of 32-bit pixels or a YUV picture, already clipped to the
+/// screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plane {
     /// Bus address of the first visible pixel.
@@ -290,18 +379,120 @@ pub struct Plane {
     pub alpha: bool,
     /// Shown scaled to another size; None: at its own size.
     pub scale: Option<Scale>,
+    /// A YUV picture; None: 32-bit RGB.
+    pub yuv: Option<Yuv>,
 }
 
 impl Plane {
     /// The plane's words of a display list, as vc4_plane_mode_set() writes
     /// them for an unscaled linear RGB plane.
     pub fn words(&self, generation: Gen) -> Vec<u32> {
+        if let Some(yuv) = self.yuv {
+            return self.yuv_words(generation, yuv);
+        }
         let scale = self.scale.filter(|s| (s.width, s.height) != (self.width, self.height));
         match (generation, scale) {
             (Gen::Vc4, Some(scale)) => self.scaled_words(scale),
             (Gen::Vc4, None) => self.unity_words().to_vec(),
             (Gen::Vc5, scale) => self.words5(scale),
         }
+    }
+
+    /// The size on the screen.
+    pub fn shown_size(&self) -> (u32, u32) {
+        self.scale.map_or((self.width, self.height), |s| (s.width, s.height))
+    }
+
+    /// Line buffer memory the plane needs, in LBM words (vc4_lbm_size()).
+    pub fn lbm_words(&self, generation: Gen) -> u32 {
+        let (width, height) = self.shown_size();
+        if self.yuv.is_none() {
+            return lbm_words(generation, self.width, self.height, width, height);
+        }
+        // The chroma is always scaled vertically, so a YUV plane always
+        // needs line buffers, 16 bytes for every pixel of a line.
+        let pix_per_line = if scaling(self.width, width) == Scaling::Tpz { width } else { self.width };
+        generation.lbm_from_bytes(pix_per_line * 16)
+    }
+
+    /// The words vc4_plane_mode_set() writes for a linear YUV 4:2:0 plane.
+    /// The scaler's channel 0 takes the chroma, channel 1 the luma.
+    fn yuv_words(&self, generation: Gen, yuv: Yuv) -> Vec<u32> {
+        let (width, height) = self.shown_size();
+        let luma = (scaling(self.width, width), scaling(self.height, height));
+        // The chroma has half the size. It must go through the scaler even
+        // if it comes out at its own size.
+        let (cw, ch) = (self.width / 2, self.height / 2);
+        let on = |s: Scaling| if s == Scaling::None { Scaling::Ppf } else { s };
+        let chroma = (on(scaling(cw, width)), on(scaling(ch, height)));
+        let unity = luma == (Scaling::None, Scaling::None);
+        let (format, pointers, pitches) = match yuv.chroma {
+            Chroma::Planar { cb, cr, pitch } => {
+                (HVS_PIXEL_FORMAT_YCBCR_YUV420_3PLANE, vec![self.bus, cb, cr], vec![self.pitch, pitch, pitch])
+            }
+            Chroma::Interleaved { cbcr, pitch } => {
+                (HVS_PIXEL_FORMAT_YCBCR_YUV420_2PLANE, vec![self.bus, cbcr], vec![self.pitch, pitch])
+            }
+        };
+        let ctl0 = SCALER_CTL0_VALID
+            | SCALER_CTL0_ORDER.set(HVS_PIXEL_ORDER_XYCBCR)
+            | SCALER_CTL0_SCL0.set(scl_field(chroma.0, chroma.1))
+            | SCALER_CTL0_SCL1.set(scl_field(luma.0, luma.1));
+        // Control word 0 gets its size at the end.
+        let mut w = Vec::new();
+        match generation {
+            Gen::Vc4 => {
+                w.push(
+                    ctl0 | SCALER_CTL0_PIXEL_FORMAT.set(format)
+                        | SCALER_CTL0_RGBA_EXPAND.set(SCALER_CTL0_RGBA_EXPAND_ROUND)
+                        | if unity { SCALER_CTL0_UNITY } else { 0 },
+                );
+                w.push(
+                    SCALER_POS0_FIXED_ALPHA.set(0xff)
+                        | SCALER_POS0_START_X.set(self.x)
+                        | SCALER_POS0_START_Y.set(self.y),
+                );
+                if !unity {
+                    w.push(SCALER_POS1_SCL_WIDTH.set(width) | SCALER_POS1_SCL_HEIGHT.set(height));
+                }
+                w.push(
+                    SCALER_POS2_ALPHA_MODE.set(SCALER_POS2_ALPHA_MODE_FIXED)
+                        | SCALER_POS2_WIDTH.set(self.width)
+                        | SCALER_POS2_HEIGHT.set(self.height),
+                );
+            }
+            Gen::Vc5 => {
+                w.push(
+                    ctl0 | SCALER5_CTL0_PIXEL_FORMAT.set(format)
+                        | SCALER5_CTL0_ALPHA_EXPAND
+                        | SCALER5_CTL0_RGB_EXPAND
+                        | if unity { SCALER5_CTL0_UNITY } else { 0 },
+                );
+                w.push(SCALER5_POS0_START_X.set(self.x) | SCALER5_POS0_START_Y.set(self.y));
+                w.push(
+                    SCALER5_CTL2_ALPHA.set(0xfff)
+                        | SCALER5_CTL2_ALPHA_MODE.set(SCALER_POS2_ALPHA_MODE_FIXED),
+                );
+                if !unity {
+                    w.push(SCALER5_POS1_SCL_WIDTH.set(width) | SCALER5_POS1_SCL_HEIGHT.set(height));
+                }
+                w.push(SCALER5_POS2_WIDTH.set(self.width) | SCALER5_POS2_HEIGHT.set(self.height));
+            }
+        }
+        // Position word 3: context.
+        w.push(CONTEXT);
+        w.extend_from_slice(&pointers);
+        w.extend(pointers.iter().map(|_| CONTEXT));
+        w.extend(pitches.iter().map(|&p| SCALER_SRC_PITCH.set(p)));
+        w.extend_from_slice(&yuv.matrix.words());
+        w.push(self.scale.map_or(0, |s| s.lbm));
+        push_yuv_scaling(&mut w, chroma, (cw, ch), (width, height), true);
+        push_yuv_scaling(&mut w, luma, (self.width, self.height), (width, height), false);
+        if [chroma.0, chroma.1, luma.0, luma.1].contains(&Scaling::Ppf) {
+            w.extend_from_slice(&[SCALER_PPF_KERNEL_OFFSET.set(KERNEL_START as u32); 4]);
+        }
+        w[0] |= SCALER_CTL0_SIZE.set(w.len() as u32);
+        w
     }
 
     /// The HVS5's words for a linear RGB plane, unscaled or scaled.
@@ -437,6 +628,48 @@ impl Plane {
             SCALER_SRC_PITCH.set(self.pitch),
         ]
     }
+}
+
+/// One scaler channel's words of a YUV plane
+/// (vc4_write_scaling_parameters()).
+fn push_yuv_scaling(w: &mut Vec<u32>, how: (Scaling, Scaling), src: (u32, u32), dst: (u32, u32), chroma: bool) {
+    let tpz = |w: &mut Vec<u32>, src: u32, dst: u32| {
+        let scale = (src << 16) / dst;
+        w.push(SCALER_TPZ0_SCALE.set(scale));
+        w.push(SCALER_TPZ1_RECIP.set(u32::MAX / scale));
+    };
+    if how.0 == Scaling::Ppf {
+        w.push(yuv_ppf(src.0, dst.0, chroma));
+    }
+    if how.1 == Scaling::Ppf {
+        w.push(yuv_ppf(src.1, dst.1, chroma));
+        w.push(CONTEXT);
+    }
+    if how.0 == Scaling::Tpz {
+        tpz(w, src.0, dst.0);
+    }
+    if how.1 == Scaling::Tpz {
+        tpz(w, src.1, dst.1);
+        w.push(CONTEXT);
+    }
+}
+
+/// A PPF word with its start phase, as Linux computes it since the
+/// phase fix in vc4_write_ppf(): v6.12 starts luma and chroma at phase 0,
+/// which shifts the colours against the edges. The picture starts on a
+/// whole pixel pair here, so the phase is half a pixel for luma and a
+/// quarter for chroma, plus half of the scale's rounding error.
+fn yuv_ppf(src: u32, dst: u32, chroma: bool) -> u32 {
+    const PHASE_BITS: u32 = 6;
+    let src = src << 16;
+    let (scale, offset) = if chroma {
+        (src / dst, -(1 << PHASE_BITS >> 2))
+    } else {
+        ((src / dst) & !1, -(1 << PHASE_BITS >> 1))
+    };
+    let rounding = (src - dst * scale) as i32 >> (16 - PHASE_BITS);
+    let phase = (offset + (rounding >> 1)).min((1 << PHASE_BITS) - 1);
+    SCALER_PPF_AGC | SCALER_PPF_SCALE.set(scale) | SCALER_PPF_IPHASE.set(phase as u32)
 }
 
 /// A whole display list: the planes from bottom to top, then the end word.
@@ -806,6 +1039,7 @@ mod tests {
             height: 984,
             alpha: false,
             scale: None,
+            yuv: None,
         };
         let list = display_list(Gen::Vc4, &[plane]);
         assert_eq!(
@@ -836,6 +1070,7 @@ mod tests {
             height: 64,
             alpha: true,
             scale: None,
+            yuv: None,
         };
         let words = plane.words(Gen::Vc4);
         assert_eq!(words[1], 0xff00_0000 | 50 << 12 | 100);
@@ -846,7 +1081,7 @@ mod tests {
     fn read_list_past_alpha() {
         // Position word 0 has the alpha 0xff in its top byte, bit 31.
         let hvs = Hvs::fake(640, 480, Gen::Vc4);
-        let plane = Plane { bus: 0xc000_0000, pitch: 2560, x: 0, y: 0, width: 640, height: 480, alpha: false, scale: None };
+        let plane = Plane { bus: 0xc000_0000, pitch: 2560, x: 0, y: 0, width: 640, height: 480, alpha: false, scale: None, yuv: None };
         let list = display_list(Gen::Vc4, &[plane, plane]);
         hvs.write_dlist(0x800, &list);
         assert_eq!(hvs.read_list(0x800, 32), list);
@@ -855,8 +1090,8 @@ mod tests {
 
     #[test]
     fn decode_own_list() {
-        let cursor = Plane { bus: 0xc100_0000, pitch: 256, x: 5, y: 7, width: 64, height: 64, alpha: true, scale: None };
-        let screen = Plane { bus: 0xc000_0000, pitch: 7680, x: 0, y: 0, width: 1920, height: 1080, alpha: false, scale: None };
+        let cursor = Plane { bus: 0xc100_0000, pitch: 256, x: 5, y: 7, width: 64, height: 64, alpha: true, scale: None, yuv: None };
+        let screen = Plane { bus: 0xc000_0000, pitch: 7680, x: 0, y: 0, width: 1920, height: 1080, alpha: false, scale: None, yuv: None };
         let planes = decode_list(Gen::Vc4, &display_list(Gen::Vc4, &[screen, cursor]));
         assert_eq!(planes.len(), 2);
         let c = planes[1];
@@ -891,7 +1126,7 @@ mod tests {
             width: 1280,
             height: 720,
             alpha: false,
-            scale: Some(Scale { width: 1920, height: 1080, lbm: 0 }),
+            scale: Some(Scale { width: 1920, height: 1080, lbm: 0 }), yuv: None,
         };
         let w = plane.words(Gen::Vc4);
         assert_eq!(w.len(), 16);
@@ -912,7 +1147,7 @@ mod tests {
     fn same_size_scale_is_unity() {
         let plane = Plane {
             bus: 0, pitch: 256, x: 0, y: 0, width: 64, height: 64, alpha: true,
-            scale: Some(Scale { width: 64, height: 64, lbm: 0 }),
+            scale: Some(Scale { width: 64, height: 64, lbm: 0 }), yuv: None,
         };
         assert_eq!(plane.words(Gen::Vc4).len(), 7);
         assert_ne!(plane.words(Gen::Vc4)[0] & SCALER_CTL0_UNITY, 0);
@@ -928,7 +1163,7 @@ mod tests {
     }
 
     fn screen(width: u32, height: u32) -> Plane {
-        Plane { bus: 0xc010_0000, pitch: width * 4, x: 0, y: 0, width, height, alpha: false, scale: None }
+        Plane { bus: 0xc010_0000, pitch: width * 4, x: 0, y: 0, width, height, alpha: false, scale: None, yuv: None }
     }
 
     #[test]
@@ -1010,5 +1245,156 @@ mod tests {
         hvs.set_reg(SCALER_DISPSTAT, 1 << 17);
         assert_eq!(hvs.errors(1), ["EUFLOW"]);
         assert_eq!(dispstat_errors(1), 0x0e00 << 8 | 0x80);
+    }
+
+    fn video(width: u32, height: u32, shown: (u32, u32)) -> Plane {
+        let size = width * height;
+        Plane {
+            bus: 0xc100_0000,
+            pitch: width,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            alpha: false,
+            scale: Some(Scale { width: shown.0, height: shown.1, lbm: 0x40 }),
+            yuv: Some(Yuv {
+                chroma: Chroma::Planar { cb: 0xc100_0000 + size, cr: 0xc100_0000 + size + size / 4, pitch: width / 2 },
+                matrix: Matrix::Bt709,
+            }),
+        }
+    }
+
+    #[test]
+    fn yuv_scaled_up() {
+        // 1280x720 I420 on a 1920x1080 screen.
+        let w = video(1280, 720, (1920, 1080)).words(Gen::Vc4);
+        // Luma 2/3 (43690.67, even: 43690): phase -32 + 0. Chroma 1/3 (21845): phase -16.
+        let luma = 1 << 30 | 43690 << 8 | 0x60;
+        let chroma = 1 << 30 | 21845 << 8 | 0x70;
+        assert_eq!(
+            w,
+            [
+                // valid, size 28, rounding expand, YUV420 3 planes, PPF everywhere
+                0x4000_0000 | 28 << 24 | 3 << 11 | 8,
+                0xff00_0000,
+                1080 << 16 | 1920,
+                0x4000_0000 | 720 << 16 | 1280,
+                CONTEXT,
+                0xc100_0000,
+                0xc100_0000 + 1280 * 720,
+                0xc100_0000 + 1280 * 720 * 5 / 4,
+                CONTEXT,
+                CONTEXT,
+                CONTEXT,
+                1280,
+                640,
+                640,
+                0x00f0_0000,
+                0xf277_84a8,
+                0x0007_2e1d,
+                0x40,
+                chroma,
+                chroma,
+                CONTEXT,
+                luma,
+                luma,
+                CONTEXT,
+                KERNEL_START as u32,
+                KERNEL_START as u32,
+                KERNEL_START as u32,
+                KERNEL_START as u32,
+            ]
+        );
+    }
+
+    #[test]
+    fn yuv_at_its_own_size() {
+        // The luma is not scaled (unity, no position word 1), the chroma is
+        // scaled up by two and needs line buffers.
+        let w = video(640, 480, (640, 480)).words(Gen::Vc4);
+        assert_ne!(w[0] & SCALER_CTL0_UNITY, 0);
+        assert_eq!(SCALER_CTL0_SCL0.get(w[0]), 0);
+        assert_eq!(w[2], 0x4000_0000 | 480 << 16 | 640);
+        assert_eq!(SCALER_CTL0_SIZE.get(w[0]) as usize, w.len());
+        assert_eq!(video(640, 480, (640, 480)).lbm_words(Gen::Vc4), 640 * 8);
+        assert_eq!(video(640, 480, (640, 480)).lbm_words(Gen::Vc5), 640 * 4);
+    }
+
+    #[test]
+    fn yuv_half_size_forces_the_chroma_scaler() {
+        // 1920x1080 at 960x540: the chroma comes out at its own size, but
+        // must still be filtered (PPF); the luma is scaled down (TPZ).
+        let w = video(1920, 1080, (960, 540)).words(Gen::Vc4);
+        assert_eq!(SCALER_CTL0_SCL0.get(w[0]), 0);
+        assert_eq!(SCALER_CTL0_SCL1.get(w[0]), 3);
+        // Chroma: PPF, PPF, context; luma: TPZ twice with a reciprocal.
+        assert_eq!(w[18], SCALER_PPF_AGC | SCALER_PPF_SCALE.set(1 << 16) | 0x70);
+        assert_eq!(w[21], SCALER_TPZ0_SCALE.set(2 << 16));
+    }
+
+    #[test]
+    fn yuv_interleaved() {
+        let mut p = video(1280, 720, (1920, 1080));
+        p.yuv = Some(Yuv { chroma: Chroma::Interleaved { cbcr: 0xc200_0000, pitch: 1280 }, matrix: Matrix::Bt601 });
+        let w = p.words(Gen::Vc4);
+        assert_eq!(SCALER_CTL0_PIXEL_FORMAT.get(w[0]), 9);
+        assert_eq!(w[5..13], [0xc100_0000, 0xc200_0000, CONTEXT, CONTEXT, 1280, 1280, 0x00f0_0000, 0xe733_04a8]);
+    }
+
+    #[test]
+    fn hvs5_yuv() {
+        let w = video(1280, 720, (1920, 1080)).words(Gen::Vc5);
+        assert_eq!(w[0], 0x4000_0000 | 29 << 24 | 1 << 12 | 1 << 11 | 8);
+        assert_eq!(w[1..5], [0, 0x4000_fff0, 1080 << 16 | 1920, 720 << 16 | 1280]);
+        assert_eq!(w.len(), 29);
+        assert_eq!(w[18], 0x40);
+    }
+
+    #[test]
+    fn yuv_decodes_with_the_rgb_planes() {
+        // vc4shot walks the list by the size of each plane.
+        for generation in [Gen::Vc4, Gen::Vc5] {
+            let list = display_list(generation, &[screen(1920, 1080), video(1280, 720, (1920, 1080)), screen(64, 64)]);
+            let planes = decode_list(generation, &list);
+            assert_eq!(planes.len(), 3);
+            assert_eq!((planes[1].width, planes[1].height, planes[1].bus), (1920, 1080, 0xc100_0000));
+        }
+    }
+
+    #[test]
+    fn lbm_fits_a_full_hd_video() {
+        let words = video(1920, 1080, (1920, 1080)).lbm_words(Gen::Vc4);
+        assert_eq!(words, 1920 * 8);
+        assert!(words + lbm_words(Gen::Vc4, 1280, 720, 1920, 1080) < lbm_size(Gen::Vc4));
+    }
+
+    #[test]
+    fn windows() {
+        let full = (0, 0, 1280, 720);
+        let screen = (1920, 1080);
+        // Full screen.
+        assert_eq!(window(full, (0, 0, 1920, 1080), screen), Some(Window { src: full, dst: (0, 0, 1920, 1080) }));
+        // Half off the left edge: the right half of the picture.
+        let w = window(full, (-640, 100, 1280, 720), screen).unwrap();
+        assert_eq!((w.src, w.dst), ((640, 0, 640, 720), (0, 100, 640, 720)));
+        // Over the right and bottom edges, scaled by 1.5.
+        let w = window(full, (960, 540, 1920, 1080), screen).unwrap();
+        assert_eq!((w.src, w.dst), ((0, 0, 640, 360), (960, 540, 960, 540)));
+        // An odd cut is rounded down to a pixel pair.
+        let w = window(full, (-1, 0, 1280, 720), screen).unwrap();
+        assert_eq!((w.src, w.dst), ((0, 0, 1278, 720), (0, 0, 1279, 720)));
+        // Not on the screen, or nothing to show.
+        assert_eq!(window(full, (1920, 0, 64, 64), screen), None);
+        assert_eq!(window(full, (-64, 0, 64, 64), screen), None);
+        assert_eq!(window(full, (0, 0, 0, 10), screen), None);
+        assert_eq!(window(full, (i32::MAX, 0, 4095, 10), screen), None);
+        // The source never ends behind its rectangle.
+        for x in -1300..1930 {
+            if let Some(w) = window(full, (x, 0, 1300, 700), screen) {
+                assert!(w.src.0 + w.src.2 <= 1280 && w.src.0 % 2 == 0 && w.src.2 % 2 == 0);
+                assert!(w.dst.0 + w.dst.2 <= 1920);
+            }
+        }
     }
 }
