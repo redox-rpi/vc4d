@@ -18,12 +18,12 @@ use common::dma::Dma;
 use driver_graphics::kms::connector::{modeinfo_for_size, KmsConnectorDriver, KmsConnectorStatus};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::framebuffer::KmsFramebuffer;
-use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
+use driver_graphics::kms::objects::{KmsObjectId, KmsObjects, KmsRect};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneDriver, KmsPlaneState, KmsPlaneType};
 use driver_graphics::{Buffer, Damage, DumbBufferConfig, GraphicsAdapter};
 use syscall::PAGE_SIZE;
 
-use crate::hvs::{self, Channel, Hvs, Plane};
+use crate::hvs::{self, Channel, Chroma, Hvs, Matrix, Plane, Yuv};
 use crate::shot::{self, ShotPlane};
 
 /// Two places for our display lists, far above the firmware's. A new list
@@ -35,8 +35,9 @@ use crate::shot::{self, ShotPlane};
 /// written per frame (update): with two slots and several lists per frame,
 /// vc4d overwrote the list the HVS was reading, and the rest of that frame
 /// showed garbage (stripes on cursor moves, redox-rpi#563).
-// 128 words each: five scaled planes take 16 words each.
-const LIST_SLOTS: [usize; 3] = [0x800, 0x880, 0x900];
+// 256 words each: a scaled RGB plane takes up to 17 words, a YUV plane up
+// to 33, and there are five planes.
+const LIST_SLOTS: [usize; 3] = [0x700, 0x800, 0x900];
 
 /// Orbital draws its pointer into a 64x64 ARGB buffer.
 const CURSOR_SIZE: u32 = 64;
@@ -235,29 +236,38 @@ impl Vc4Adapter {
     }
 
     /// Planes in the clients' mode, scaled to the channel's size, each
-    /// with its own line buffer.
+    /// with its own line buffer. A plane that no longer fits into the line
+    /// buffer memory is left out: the HVS would draw garbage.
     fn to_output(&self, planes: Vec<Plane>) -> Vec<Plane> {
         let (sw, sh) = self.screen;
         let (cw, ch) = (self.channel.width, self.channel.height);
-        if (sw, sh) == (cw, ch) {
+        if (sw, sh) == (cw, ch) && planes.iter().all(|p| p.yuv.is_none()) {
             return planes;
         }
         let mut lbm = 0;
         let generation = self.hvs.generation();
         planes
             .into_iter()
-            .map(|mut p| {
+            .filter_map(|mut p| {
+                if (sw, sh) == (cw, ch) && p.yuv.is_none() {
+                    return Some(p);
+                }
+                let (shown_w, shown_h) = p.shown_size();
                 let sx = |v: u32| (u64::from(v) * u64::from(cw) / u64::from(sw)) as u32;
                 let sy = |v: u32| (u64::from(v) * u64::from(ch) / u64::from(sh)) as u32;
                 let (x, y) = (sx(p.x), sy(p.y));
-                let width = (sx(p.x + p.width) - x).max(1);
-                let height = (sy(p.y + p.height) - y).max(1);
+                let width = (sx(p.x + shown_w) - x).max(1);
+                let height = (sy(p.y + shown_h) - y).max(1);
                 p.scale = Some(hvs::Scale { width, height, lbm });
-                lbm += hvs::lbm_words(generation, p.width, p.height, width, height)
-                    .next_multiple_of(generation.lbm_align());
+                let words = p.lbm_words(generation).next_multiple_of(generation.lbm_align());
+                if lbm + words > hvs::lbm_size(generation) {
+                    println!("vc4d: no line buffer memory left for a plane of {}x{}", p.width, p.height);
+                    return None;
+                }
+                lbm += words;
                 p.x = x;
                 p.y = y;
-                p
+                Some(p)
             })
             .collect()
     }
@@ -331,6 +341,7 @@ impl Vc4Adapter {
                 height: p.height,
                 alpha: false,
                 scale: None,
+                yuv: None,
             },
             pixels: dst,
             _buffer: dst_buf,
@@ -399,11 +410,99 @@ impl Vc4Adapter {
                 height: height as u32,
                 alpha,
                 scale: None,
+                yuv: None,
             },
             pixels: unsafe { fb.buffer.ptr.as_ptr().cast::<u8>().add(offset) },
             _buffer: fb.buffer.clone(),
         })
     }
+}
+
+impl Vc4Adapter {
+    /// A YUV 4:2:0 frame (YUV420, YVU420 or NV12) on an overlay plane,
+    /// scaled from the client's source to its destination rectangle by the
+    /// HVS. Err: the client asked for something the HVS cannot show.
+    ///
+    /// driver-graphics keeps only the first of a framebuffer's planes, so
+    /// all of them must be in one buffer, one behind the other without
+    /// gaps: Y with the framebuffer's pitch, then the colour planes of half
+    /// the pitch each (YUV420: Cb, Cr; YVU420: Cr, Cb), or one of the same
+    /// pitch (NV12). The buffer is a dumb buffer narrower than the screen
+    /// in its 32-bit pixels, else it would be in normal memory (see
+    /// create_dumb_buffer).
+    fn place_yuv(
+        &self,
+        fb: &KmsFramebuffer<Self>,
+        src: &KmsRect<u32>,
+        dst: &KmsRect<i32>,
+    ) -> Result<Option<Shown>, &'static str> {
+        let mem = fb.buffer.dma.as_ref().ok_or("not in contiguous memory")?;
+        let (pitch, height) = (fb.pitch, fb.height);
+        if fb.width % 2 != 0 || height % 2 != 0 || pitch % 2 != 0 {
+            return Err("odd size or pitch");
+        }
+        if pitch < fb.width || fb.width > 1920 || height > 1920 || pitch > 0xffff {
+            return Err("size or pitch out of range");
+        }
+        let luma = pitch as usize * height as usize;
+        if luma / 2 * 3 > fb.buffer.size() {
+            return Err("buffer too small for the frame");
+        }
+        // The source is in 16.16 fixed point.
+        let src = (src.x >> 16, src.y >> 16, src.width >> 16, src.height >> 16);
+        if src.0.checked_add(src.2).is_none_or(|e| e > fb.width) || src.1.checked_add(src.3).is_none_or(|e| e > height) {
+            return Err("source outside the frame");
+        }
+        if dst.width > 4095 || dst.height > 4095 {
+            return Err("destination too large");
+        }
+        let Some(w) = hvs::window(src, (dst.x, dst.y, dst.width, dst.height), self.screen) else {
+            return Ok(None);
+        };
+        let (sx, sy, sw, sh) = w.src;
+        if sw > w.dst.2 * 8 || sh > w.dst.3 * 8 {
+            return Err("scaled down too far");
+        }
+        let base = (mem.physical() + self.ram_bus_offset) as u32;
+        let first = |plane: u32, pitch: u32| base + plane + sy / 2 * pitch + sx / 2;
+        let luma = luma as u32;
+        let chroma = match fb.pixel_format as u32 {
+            DRM_FORMAT_YUV420 => Chroma::Planar { cb: first(luma, pitch / 2), cr: first(luma / 4 * 5, pitch / 2), pitch: pitch / 2 },
+            DRM_FORMAT_YVU420 => Chroma::Planar { cb: first(luma / 4 * 5, pitch / 2), cr: first(luma, pitch / 2), pitch: pitch / 2 },
+            DRM_FORMAT_NV12 => Chroma::Interleaved { cbcr: base + luma + sy / 2 * pitch + sx, pitch },
+            _ => return Err("pixel format not supported"),
+        };
+        // As players assume without other information: HD video is BT.709.
+        let matrix = if height >= 720 { Matrix::Bt709 } else { Matrix::Bt601 };
+        let offset = sy * pitch + sx;
+        Ok(Some(Shown {
+            plane: Plane {
+                bus: base + offset,
+                pitch,
+                x: w.dst.0,
+                y: w.dst.1,
+                width: sw,
+                height: sh,
+                alpha: false,
+                scale: Some(hvs::Scale { width: w.dst.2, height: w.dst.3, lbm: 0 }),
+                yuv: Some(Yuv { chroma, matrix }),
+            },
+            pixels: unsafe { fb.buffer.ptr.as_ptr().cast::<u8>().add(offset as usize) },
+            _buffer: fb.buffer.clone(),
+        }))
+    }
+}
+
+/// drm_fourcc.h: the letters, first one lowest.
+const fn fourcc(code: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*code)
+}
+const DRM_FORMAT_YUV420: u32 = fourcc(b"YU12");
+const DRM_FORMAT_YVU420: u32 = fourcc(b"YV12");
+const DRM_FORMAT_NV12: u32 = fourcc(b"NV12");
+
+fn is_yuv(format: u32) -> bool {
+    matches!(format, DRM_FORMAT_YUV420 | DRM_FORMAT_YVU420 | DRM_FORMAT_NV12)
 }
 
 #[derive(Debug)]
@@ -548,6 +647,19 @@ impl GraphicsAdapter for Vc4Adapter {
             crate::trace::event("damage", (0, 0, 0, 0), 0);
         }
         let shown = match (&new_plane_state.fb, new_plane_state.crtc_id) {
+            (Some(fb), Some(_)) if is_yuv(fb.pixel_format as u32) => {
+                if overlay.is_none() {
+                    println!("vc4d: YUV frames only on overlay planes");
+                    return Err(syscall::Error::new(syscall::EINVAL));
+                }
+                match self.place_yuv(fb, &new_plane_state.src_rect, &new_plane_state.crtc_rect) {
+                    Ok(shown) => shown,
+                    Err(why) => {
+                        println!("vc4d: YUV frame {}x{} refused: {why}", fb.width, fb.height);
+                        return Err(syscall::Error::new(syscall::EINVAL));
+                    }
+                }
+            }
             (Some(fb), Some(_)) if cursor => {
                 // Orbital gives the pointer's position; the image's top
                 // left corner is the hotspot away from it.
