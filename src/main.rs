@@ -530,8 +530,10 @@ fn modes_scheme(
     };
     let current = if (channel.width, channel.height) == (1280, 720) { p720 } else { own };
     let mut listed = edid.map(vc4_mode::menu::monitor_modes).unwrap_or_default();
-    // 720p only if the monitor names it.
-    let can = |m| (firmware.is_some() || fake) && (m == own || m == p720);
+    // Only modes the monitor names, and none larger than the firmware's:
+    // the clients' buffers have its size.
+    let fits = |m: &vc4_edid::Mode| m.width <= own.width && m.height <= own.height;
+    let can = |m| (firmware.is_some() || fake) && (m == own || fits(&m) && vc4_mode::cea_mode(&m).is_some());
     for m in [own, current].into_iter().chain(fake.then_some(p720)) {
         if !listed.contains(&m) {
             listed.insert(0, m);
@@ -576,12 +578,7 @@ fn change_mode(
             *switch = Some(mode720_bcm2837::Switch::open(fdt, hvs, ch, same, list)?);
         }
         let switch = switch.as_mut().ok_or("no mode registers")?;
-        let to = if (wanted.width, wanted.height) == (1280, 720) {
-            mode720_bcm2837::Which::P720
-        } else {
-            mode720_bcm2837::Which::Firmware
-        };
-        let result = switch.set(fdt, hvs, to, &format!("{wanted}"));
+        let result = switch.set(fdt, hvs, &wanted, &format!("{wanted}"));
         let list = switch.firmware_list();
         result?;
         list

@@ -314,6 +314,43 @@ pub fn pllh_pix_div(pll_hz: u64, pixel_hz: u64) -> Option<u32> {
     ((1..256).contains(&div) && near).then_some(div as u32)
 }
 
+/// Modes that need no other PLLH rate than the firmware's 1080p60: 148.5 or
+/// 74.25 MHz. CEA-861 number (VIC) and timing, all with positive sync.
+pub const CEA_MODES: [(u8, Timing); 7] = [
+    (16, cea(148_500, [1920, 88, 44, 148], [1080, 4, 5, 36])),
+    (31, cea(148_500, [1920, 528, 44, 148], [1080, 4, 5, 36])),
+    (34, cea(74_250, [1920, 88, 44, 148], [1080, 4, 5, 36])),
+    (33, cea(74_250, [1920, 528, 44, 148], [1080, 4, 5, 36])),
+    (32, cea(74_250, [1920, 638, 44, 148], [1080, 4, 5, 36])),
+    (4, cea(74_250, [1280, 110, 40, 220], [720, 5, 5, 20])),
+    (19, cea(74_250, [1280, 440, 40, 220], [720, 5, 5, 20])),
+];
+
+/// Active, front porch, sync pulse, back porch.
+const fn cea(pixel_khz: u32, h: [u32; 4], v: [u32; 4]) -> Timing {
+    Timing {
+        pixel_khz,
+        hactive: h[0],
+        hfp: h[1],
+        hsync: h[2],
+        hbp: h[3],
+        vactive: v[0],
+        vfp: v[1],
+        vsync: v[2],
+        vbp: v[3],
+        hsync_positive: true,
+        vsync_positive: true,
+        interlaced: false,
+    }
+}
+
+/// The CEA-861 number and timing of a mode vc4d can set.
+pub fn cea_mode(mode: &vc4_edid::Mode) -> Option<(u8, Timing)> {
+    CEA_MODES.into_iter().find(|(_, t)| {
+        !mode.interlaced && (t.hactive, t.vactive, t.refresh_mhz()) == (mode.width, mode.height, mode.hz * 1000)
+    })
+}
+
 /// Words of one packet in the HDMI core's packet memory.
 pub const PACKET_WORDS: usize = 9;
 
@@ -802,6 +839,22 @@ mod tests {
         assert_eq!(pllh_pix_div(pll, 108_000_000), None);
         assert_eq!(pllh_pix_div(pll, 0), None);
         assert_eq!(pllh_hz(0x4d, 0, 0), None);
+    }
+
+    #[test]
+    fn cea_modes() {
+        let pll = 1_485_000_000;
+        for (vic, t) in CEA_MODES {
+            // The same mode as the EDID's table has under this number.
+            let mode = vc4_edid::vic_mode(vic).unwrap();
+            assert_eq!(cea_mode(&mode), Some((vic, t)), "VIC {vic}");
+            assert!(pllh_pix_div(pll, u64::from(t.pixel_khz) * 1000).is_some());
+            assert!(pv2(&t).is_ok() && hdmi_timing(&t).is_ok(), "VIC {vic}");
+        }
+        let other = |width, height, hz, interlaced| cea_mode(&vc4_edid::Mode { width, height, hz, interlaced });
+        assert_eq!(other(1920, 1080, 60, true), None);
+        assert_eq!(other(1280, 1024, 60, false), None);
+        assert_eq!(other(1920, 1080, 24, false).unwrap().0, 32);
     }
 
     #[test]
