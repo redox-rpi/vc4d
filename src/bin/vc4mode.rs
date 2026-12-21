@@ -4,8 +4,10 @@
 // through vc4d's /scheme/displaymode.
 //
 //   vc4mode                    the modes; * is the one on the screen
-//   vc4mode 1280x720[@60]      sets it and asks; without "y" within 15 s
+//   vc4mode 1280x720 [60]      sets it and asks; without "y" within 15 s
 //                              vc4d goes back to the mode before
+//                              (1280x720@60 works too, but Redox's shell
+//                              ion takes the @ for a variable: quote it)
 //   vc4mode confirm            keeps a mode that waits for the answer
 //   vc4mode back               back at once
 //
@@ -59,7 +61,7 @@ fn settled() -> Result<Status, String> {
 
 fn list(status: &Status) {
     for (mode, current, _) in status.modes.iter().filter(|m| m.2 || m.1) {
-        println!("{} {mode}", if *current { "*" } else { " " });
+        println!("{} {}x{} {}", if *current { "*" } else { " " }, mode.width, mode.height, mode.hz);
     }
     let others: Vec<String> = status.modes.iter().filter(|m| !m.2 && !m.1).map(|m| m.0.to_string()).collect();
     if !others.is_empty() {
@@ -71,7 +73,7 @@ fn list(status: &Status) {
 }
 
 fn set(text: &str) -> Result<(), String> {
-    let mode = parse_mode(text).ok_or_else(|| format!("\"{text}\" is no mode, write it as 1280x720 or 1280x720@60"))?;
+    let mode = parse_mode(text).ok_or_else(|| format!("\"{text}\" is no mode, write it as 1280x720 or 1280x720 60"))?;
     let before = status()?;
     if before.current() == Some(mode) {
         println!("{mode} is on already");
@@ -130,11 +132,12 @@ fn main() -> ExitCode {
         ["confirm"] => request("confirm"),
         ["back"] => request("back").and_then(|()| settled().map(|s| list(&s))),
         ["-h" | "--help"] => {
-            println!("usage: vc4mode [<width>x<height>[@<hz>] | confirm | back]");
+            println!("usage: vc4mode [<width>x<height> [<hz>] | confirm | back]");
             Ok(())
         }
         [mode] => set(mode),
-        _ => Err("usage: vc4mode [<width>x<height>[@<hz>] | confirm | back]".into()),
+        [size, hz] if !size.contains('@') => set(&format!("{size}@{hz}")),
+        _ => Err("usage: vc4mode [<width>x<height> [<hz>] | confirm | back]".into()),
     };
     // Leaves without waiting for the thread that may still read stdin.
     match result {
