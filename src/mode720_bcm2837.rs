@@ -345,6 +345,7 @@ pub fn switch(fdt: Option<&Fdt>, hvs: &Hvs, ch: usize, same: &Same, after: After
             height: t.vactive.min(p.height),
             alpha: false,
             scale: None,
+            yuv: None,
         }]),
         None => hvs.list(&[]),
     };
