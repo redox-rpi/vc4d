@@ -285,6 +285,59 @@ pub fn readback_mask(offset: usize) -> u32 {
     }
 }
 
+/// The crystal of the BCM283x boards.
+const OSC_HZ: u64 = 19_200_000;
+/// A2W_PLLH_PIX feeds the pixel clock through a fixed divider.
+const PLLH_PIX_FIXED: u64 = 10;
+
+/// PLLH's rate from A2W_PLLH_CTRL, _FRAC and _ANA1 (Linux clk-bcm2835.c,
+/// bcm2835_pll_get_rate()); None when the pre-divider is 0.
+pub fn pllh_hz(ctrl: u32, frac: u32, ana1: u32) -> Option<u64> {
+    let mul = u64::from(ctrl & 0x3ff) << 20 | u64::from(frac & 0xf_ffff);
+    let pdiv = u64::from(ctrl >> 12 & 0x7);
+    // PLLH's feedback pre-divider is ANA1 bit 11.
+    let mul = if ana1 & 1 << 11 != 0 { mul * 2 } else { mul };
+    (pdiv != 0).then(|| ((OSC_HZ * mul) >> 20) / pdiv)
+}
+
+/// The A2W_PLLH_PIX divider that gives `pixel_hz` from PLLH as it runs, if
+/// there is one within 0.1 % (the PLL itself is not changed).
+pub fn pllh_pix_div(pll_hz: u64, pixel_hz: u64) -> Option<u32> {
+    let want = pixel_hz * PLLH_PIX_FIXED;
+    if want == 0 {
+        return None;
+    }
+    let div = (pll_hz + want / 2) / want;
+    let near = pll_hz.abs_diff(div * want) <= pll_hz / 1000;
+    ((1..256).contains(&div) && near).then_some(div as u32)
+}
+
+/// Words of one packet in the HDMI core's packet memory.
+pub const PACKET_WORDS: usize = 9;
+
+/// The AVI packet with another CEA-861 mode number (VIC) and a new
+/// checksum; None if `words` holds no valid AVI packet. Each pair of words
+/// carries 3 and 4 bytes (vc4_hdmi_write_infoframe()).
+pub fn avi_with_vic(words: &[u32; PACKET_WORDS], vic: u8) -> Option<[u32; PACKET_WORDS]> {
+    let byte = |w: usize, b: usize| (words[w] >> (8 * b)) as u8;
+    let mut sum = 0u8;
+    for w in 0..PACKET_WORDS {
+        for b in 0..if w % 2 == 0 { 3 } else { 4 } {
+            sum = sum.wrapping_add(byte(w, b));
+        }
+    }
+    // Type 0x82, 13 bytes; the bytes add up to 0.
+    if (byte(0, 0), byte(0, 2), sum) != (0x82, 13, 0) {
+        return None;
+    }
+    let mut new = *words;
+    let old = byte(2, 0);
+    new[2] = words[2] & !0xff | u32::from(vic);
+    let check = byte(1, 0).wrapping_add(old).wrapping_sub(vic);
+    new[1] = words[1] & !0xff | u32::from(check);
+    Some(new)
+}
+
 /// Registers that differ between two sets: (name, ours, theirs).
 pub fn differences(
     ours: &[(usize, &'static str, u32)],
@@ -733,5 +786,31 @@ mod tests {
         let h = hdmi_timing_bcm2711(&P720).unwrap();
         assert_eq!(h.horza, 110 << 16 | 1 << 15 | 1 << 14 | 1280);
         assert_eq!(h.verta0, 5 << 24 | 5 << 16 | 720);
+    }
+
+    /// PLLH, its pixel divider and the AVI packet of the closed firmware at
+    /// 1080p60 on a 3B+ (pi-tests Test 1169).
+    #[test]
+    fn pllh_of_the_firmware() {
+        let pll = pllh_hz(0x0002_104d, 0x0005_8000, 0x0000_000c).unwrap();
+        assert_eq!(pll, 1_485_000_000);
+        assert_eq!(pllh_pix_div(pll, 148_500_000), Some(1));
+        assert_eq!(pllh_pix_div(pll, 74_250_000), Some(2));
+        // 1280x1024 needs another PLL rate.
+        assert_eq!(pllh_pix_div(pll, 108_000_000), None);
+        assert_eq!(pllh_pix_div(pll, 0), None);
+        assert_eq!(pllh_hz(0x4d, 0, 0), None);
+    }
+
+    #[test]
+    fn avi_packet_for_720p() {
+        let fw = [0x000d_0282, 0x00a8_10a7, 0x0000_0010, 0, 0, 0, 0, 0, 0];
+        let new = avi_with_vic(&fw, 4).unwrap();
+        assert_eq!(new, [0x000d_0282, 0x00a8_10b3, 0x0000_0004, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(avi_with_vic(&new, 16), Some(fw));
+        let mut bad = fw;
+        bad[1] ^= 1;
+        assert_eq!(avi_with_vic(&bad, 4), None);
+        assert_eq!(avi_with_vic(&[0; PACKET_WORDS], 4), None);
     }
 }

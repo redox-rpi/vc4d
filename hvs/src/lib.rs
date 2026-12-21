@@ -878,9 +878,14 @@ impl Hvs {
     /// Changes the channel's output size and keeps its other bits: for a
     /// new mode, while the pixel valve that pulls from it is stopped.
     pub fn set_channel_size(&self, index: usize, width: u32, height: u32) {
+        self.set_channel_ctrl(index, self.channel_ctrl_sized(index, width, height));
+    }
+
+    /// SCALER_DISPCTRLX of the channel with another output size, not
+    /// written.
+    pub fn channel_ctrl_sized(&self, index: usize, width: u32, height: u32) -> u32 {
         let (w, h) = self.generation.dispctrlx_size();
-        let ctrl = self.reg(scaler_dispctrlx(index)) & !(w.mask() | h.mask());
-        self.set_reg(scaler_dispctrlx(index), ctrl | w.set(width) | h.set(height));
+        self.channel_ctrl(index) & !(w.mask() | h.mask()) | w.set(width) | h.set(height)
     }
 
     /// One line about the channel's registers, for the log.

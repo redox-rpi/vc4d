@@ -33,8 +33,9 @@
 // ddcbus/src/stb.rs); vc4d then compares pixel valve 2 and the HDMI0 timing for
 // the preferred mode with the firmware's, and with VC4D_MODE=write or
 // /etc/vc4d-mode-write writes them itself when they match (redox-rpi#671).
-// VC4D_MODE=720p (or /etc/vc4d-mode-720p) switches the BCM2711 to
-// 1280x720 and back (mode720.rs, redox-rpi#671 step 4).
+// VC4D_MODE=720p (or /etc/vc4d-mode-720p) switches to 1280x720 and back
+// (BCM2711: mode720.rs, redox-rpi#671 step 4; BCM2837: mode720_bcm2837.rs,
+// redox-rpi#824 step 2).
 // VC4D_FLIP=off scans the client's buffer
 // out directly, as before (adapter.rs, Flip): without it the primary
 // plane is double buffered.
@@ -59,6 +60,7 @@ mod irqprobe;
 mod vblank;
 mod mode;
 mod mode720;
+mod mode720_bcm2837;
 use vc4_hvs as hvs;
 mod shot;
 mod trace;
@@ -178,16 +180,18 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // The firmware's display runs: compare its pixel valve 2 with what
     // vc4d would write for the EDID's preferred mode (read only).
     // The mode registers below are the BCM283x's.
+    let mut same_bcm2837 = None;
     if let (Some(edid), None, false) = (&edid, fake, vc5) {
         let same = mode::compare(fdt.as_ref(), edid);
         if env::var("VC4D_MODE").is_ok_and(|v| v == "write") {
-            match same {
+            match &same {
                 Some(same) => {
-                    mode::write_mode(fdt.as_ref(), &same);
+                    mode::write_mode(fdt.as_ref(), same);
                 }
                 None => println!("vc4d: mode: write: skipped, pixel valve 2 differs from the firmware's"),
             }
         }
+        same_bcm2837 = same;
     }
 
     // The firmware's channels and lists, for the log: what the Pi tests
@@ -211,6 +215,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     thread::sleep(Duration::from_millis(50));
     if fake.is_none() && hvs.frame_count(channel.index) == before {
         give_up(daemon, &format!("channel {} does not run", channel.index));
+    }
+    // redox-rpi#824 step 2: 1280x720 on the BCM2837, then back unless kept.
+    if let (Some(_), None, false, Some(after)) = (&edid, fake, vc5, mode720::wanted()) {
+        match &same_bcm2837 {
+            Some(same) => {
+                if mode720_bcm2837::switch(fdt.as_ref(), &hvs, channel.index, same, after) {
+                    channel = hvs.channel(channel.index).unwrap_or(channel);
+                }
+            }
+            None => println!("vc4d: mode4: 720p: skipped, the firmware's mode registers differ from vc4d's"),
+        }
     }
     // The BCM2711 compares and dumps read only (redox-rpi#671 step 2), now
     // that a channel is seen running: the HDMI block is clocked.
