@@ -76,6 +76,8 @@ pub struct Vc4Adapter {
     pub lists: u32,
     /// The planes shown now, for screenshots (shot.rs).
     pub shown: shot::Shown,
+    /// `screen` for the watch thread.
+    pub shot_screen: shot::Screen,
     /// Two scanout buffers for the primary plane (VC4D_FLIP, on unless
     /// `off`); None: the client's buffer is scanned out directly.
     pub flip: Option<Flip>,
@@ -182,6 +184,36 @@ pub struct Shown {
 }
 
 impl Vc4Adapter {
+    /// After a mode change: the channel's new size, and the list to show
+    /// without a client. The clients follow on the hot plug event and draw
+    /// again in the new size; until then the primary plane shows its top
+    /// left part. Cursor and overlays go, they may lie outside.
+    pub fn mode_changed(&mut self, channel: Channel, firmware_list: usize) {
+        self.channel = channel;
+        self.screen = (channel.width, channel.height);
+        *self.shot_screen.lock().unwrap() = self.screen;
+        self.firmware_list = firmware_list;
+        self.cursor = None;
+        self.overlays.iter_mut().for_each(|o| *o = None);
+        if let Some(primary) = &mut self.primary {
+            primary.plane.width = primary.plane.width.min(channel.width);
+            primary.plane.height = primary.plane.height.min(channel.height);
+        }
+        if let Some(flip) = &mut self.flip {
+            // The buffers are the size of the largest mode; a new width
+            // changes where the rows lie, so both need a full copy.
+            flip.synced = [0, 0];
+            flip.last = (0, 0, 0, 0);
+            if let Some(p) = &mut flip.pending {
+                p.width = p.width.min(channel.width);
+                p.height = p.height.min(channel.height);
+                p.changed = (0, 0, p.width, p.height);
+            }
+        }
+        self.list_frame = None;
+        self.update();
+    }
+
     /// Writes the display list for the current planes and points the
     /// channel at it.
     fn update(&mut self) {
@@ -577,7 +609,7 @@ impl GraphicsAdapter for Vc4Adapter {
         Some((CURSOR_SIZE.into(), CURSOR_SIZE.into()))
     }
 
-    /// The mode the firmware set up at power-on, the only one for now.
+    /// The mode on the screen now; displaymode.rs changes it.
     fn probe_connector(
         &mut self,
         objects: &mut KmsObjects<Self>,

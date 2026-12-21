@@ -34,6 +34,9 @@ unsafe impl Send for ShotPlane {}
 /// The planes of the current display list, bottom first.
 pub type Shown = Arc<Mutex<Vec<ShotPlane>>>;
 
+/// The clients' screen size; a mode change changes it.
+pub type Screen = Arc<Mutex<(u32, u32)>>;
+
 /// A YUV plane's pixels in normal memory. The display buffer is uncached:
 /// reading it byte by byte took over a minute for one 720p frame on the 3B+.
 struct YuvCopy {
@@ -121,11 +124,13 @@ pub fn write(path: &str, width: usize, height: usize, planes: &[ShotPlane]) -> s
 }
 
 /// Answers a request if there is one; called by the watch thread.
-pub fn serve(shown: &Shown, width: usize, height: usize) {
+pub fn serve(shown: &Shown, screen: &Screen) {
     if fs::remove_file(REQUEST).is_err() {
         return;
     }
     let planes = shown.lock().unwrap().clone();
+    let (width, height) = *screen.lock().unwrap();
+    let (width, height) = (width as usize, height as usize);
     match write(PICTURE, width, height, &planes) {
         Ok(()) => println!("vc4d: shot: wrote {PICTURE} ({width}x{height}, {} planes)", planes.len()),
         Err(err) => println!("vc4d: shot: cannot write {PICTURE}: {err}"),

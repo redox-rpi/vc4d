@@ -128,7 +128,10 @@ impl DdcScheme {
         let bus = self.bus.as_ref().ok_or("the bus is not open")?;
         let mut tries = 0;
         loop {
-            match op(bus) {
+            let locked = crate::lock();
+            let result = op(bus);
+            drop(locked);
+            match result {
                 Ok(()) => break,
                 Err(err) if tries >= self.options.retries => return Err(err),
                 Err(_) => {
