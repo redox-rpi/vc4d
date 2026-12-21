@@ -14,7 +14,7 @@
 // Log lines start with the name of the program (set_name), so the same
 // code logs as "vc4d:" or "ddcd:".
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use fdt::Fdt;
 
@@ -52,4 +52,12 @@ pub fn soc_phys(fdt: &Fdt, bus_addr: usize) -> usize {
         })
         .map(|r| r.parent_bus_address + (bus_addr - r.child_bus_address))
         .unwrap_or(bus_addr)
+}
+
+static BUS: Mutex<()> = Mutex::new(());
+
+/// Held for one transfer (a DDC/CI message, an EDID read): vc4d also reads
+/// the EDID after a mode change, while /scheme/ddc may be in use.
+pub fn lock() -> MutexGuard<'static, ()> {
+    BUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

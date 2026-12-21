@@ -10,6 +10,8 @@
 // firmware programmed for 1080p60 (redox-rpi Pi test row 337, socdump
 // reference pi3bp-firmware-1080p-display.regs).
 
+pub mod menu;
+
 pub use vc4_edid::Timing;
 
 /// Bytes in pixel valve 2's FIFO (HDMI) and the HVS latency Linux leaves

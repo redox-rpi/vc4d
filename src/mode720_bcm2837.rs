@@ -34,8 +34,11 @@ use crate::hvs::{self, Hvs, Plane};
 use crate::mode::{self, Same};
 use crate::mode720::{frame_ms, After, Regs, P720};
 
-/// Where the display list for the switch goes, as on the BCM2711.
-const SWITCH_LIST: usize = 0x980;
+/// Where the display lists for a switch go: above the adapter's slots and
+/// the filter kernel (0xa00), as a switch also happens while they are used.
+const SWITCH_LIST: usize = 0xa40;
+/// The firmware's picture cut to 720p, for when no client has one.
+const FIRMWARE_720P_LIST: usize = 0xa80;
 
 // HDMI core.
 const FIFO_CTL: usize = 0x05c;
@@ -129,11 +132,11 @@ struct Target {
     /// None: the firmware sends no valid AVI packet (a DVI monitor).
     avi: Option<[u32; PACKET_WORDS]>,
     hvs_ctrl: u32,
-    hvs_list: usize,
 }
 
-/// The change itself. `now` is the mode on the screen before it.
-fn apply(b: &Blocks, hvs: &Hvs, ch: usize, target: &Target, now: &Timing) {
+/// The change itself, with the display list at `list`. `now` is the mode on
+/// the screen before it.
+fn apply(b: &Blocks, hvs: &Hvs, ch: usize, target: &Target, list: usize, now: &Timing) {
     if target.avi.is_some() && !b.stop_avi() {
         println!("vc4d: mode4: the encoder still sends the AVI packet");
     }
@@ -153,7 +156,7 @@ fn apply(b: &Blocks, hvs: &Hvs, ch: usize, target: &Target, now: &Timing) {
     hvs.set_channel_ctrl(ch, 0);
     hvs.set_channel_ctrl(ch, DISPCTRLX_RESET);
     hvs.set_channel_ctrl(ch, 0);
-    hvs.set_list_start(ch, target.hvs_list);
+    hvs.set_list_start(ch, list);
     hvs.set_channel_ctrl(ch, target.hvs_ctrl);
     b.set_pix_div(target.pix_div);
     thread::sleep(Duration::from_millis(1));
@@ -197,13 +200,23 @@ fn measure(b: &Blocks, hvs: &Hvs, ch: usize) -> (u32, u32) {
     (b.hd.rd(HD_FRAME_COUNT).wrapping_sub(first), frames)
 }
 
-/// The checks without a person; true when all pass. `expected` are the
-/// encoder's and the HVS channel's counts per second.
-fn verify(b: &Blocks, hvs: &Hvs, ch: usize, fdt: Option<&Fdt>, target: &Target, expected: (u32, u32), what: &str) -> bool {
-    let mut ok = true;
+/// The checks without a person; the first failure if any. `expected` are
+/// the encoder's and the HVS channel's counts per second.
+fn verify(
+    b: &Blocks,
+    hvs: &Hvs,
+    ch: usize,
+    fdt: Option<&Fdt>,
+    target: &Target,
+    expected: (u32, u32),
+    what: &str,
+) -> Result<(), String> {
+    let mut first = Ok(());
     let mut fail = |why: String| {
         println!("vc4d: mode4: {what}: check FAILED: {why}");
-        ok = false;
+        if first.is_ok() {
+            first = Err(why);
+        }
     };
     // 1. Read-back.
     for (offset, name, value) in target.pv.regs() {
@@ -268,73 +281,40 @@ fn verify(b: &Blocks, hvs: &Hvs, ch: usize, fdt: Option<&Fdt>, target: &Target, 
     );
     // 4. The monitor on DDC.
     let mut block = [0u8; 128];
+    let _bus = vc4_ddcbus::lock();
     match vc4_ddcbus::bsc::Ddc::open(fdt).and_then(|ddc| ddc.read_edid(0, &mut block)) {
         Ok(()) if vc4_edid::checksum(&block) == 0 => println!("vc4d: mode4: {what}: EDID still answers, checksum good"),
         Ok(()) => fail("EDID checksum bad after the change".into()),
         Err(err) => fail(format!("EDID no longer answers: {err}")),
     }
-    println!("vc4d: mode4: {what}: {}", if ok { "PASS" } else { "FAILED" });
-    ok
+    println!("vc4d: mode4: {what}: {}", if first.is_ok() { "PASS" } else { "FAILED" });
+    first
 }
 
-/// Step 2. `same` is the firmware's mode as vc4d computed it, compared
-/// equal. Returns true when the screen stays at 720p.
-pub fn switch(fdt: Option<&Fdt>, hvs: &Hvs, ch: usize, same: &Same, after: After) -> bool {
-    let fw_t = same.timing;
-    let t = P720;
-    println!(
-        "vc4d: mode4: 720p: from the firmware's {}x{}@{} to 1280x720@60 on channel {ch} ({after:?})",
-        fw_t.hactive,
-        fw_t.vactive,
-        fw_t.refresh_mhz() / 1000
-    );
-    let skip = |why: &str| {
-        println!("vc4d: mode4: 720p: skipped, {why}");
-        false
-    };
-    // `same.hdmi` also says that the HSM clock runs: without it, reading
-    // the HDMI core can hang the bus.
-    let Some(fw_hdmi) = same.hdmi else {
-        return skip("the HDMI core's timing is not the firmware's mode, or its clock is off");
-    };
-    let (Ok(pv), Ok(h)) = (vc4_mode::pv2(&t), vc4_mode::hdmi_timing(&t)) else {
-        return skip("the mode does not fit the registers");
-    };
-    let Some(b) = Blocks::open(fdt) else {
-        return skip("registers not mapped");
-    };
-    let fw_div = b.a2w.rd(A2W_PLLH_PIX) & 0x1ff;
-    let pll = vc4_mode::pllh_hz(b.a2w.rd(A2W_PLLH_CTRL), b.a2w.rd(A2W_PLLH_FRAC), b.a2w.rd(A2W_PLLH_ANA1)).unwrap_or(0);
-    let div = |t: &Timing| vc4_mode::pllh_pix_div(pll, u64::from(t.pixel_khz) * 1000);
-    println!("vc4d: mode4: 720p: PLLH {pll} Hz, PLLH_PIX {fw_div}");
-    if div(&fw_t) != Some(fw_div) {
-        return skip("PLLH does not give the firmware's pixel clock as vc4d computes it");
-    }
-    let Some(pix_div) = div(&t) else {
-        return skip("PLLH's rate does not divide to 74.25 MHz");
-    };
-    let fw_avi = b.avi();
-    let sent = b.hdmi.rd(RAM_PACKET_CONFIG) & PACKET_AVI != 0;
-    let avi = if sent { vc4_mode::avi_with_vic(&fw_avi, 4) } else { None };
-    println!("vc4d: mode4: 720p: AVI packet {fw_avi:08x?}, {}", if avi.is_some() { "valid" } else { "not sent or not valid, left alone" });
+/// The two modes vc4d can set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Firmware,
+    P720,
+}
 
-    let (hd_fps, hvs_fps) = measure(&b, hvs, ch);
-    println!("vc4d: mode4: before: {hvs_fps} HVS counts/s, {hd_fps} encoder frames/s");
-    if hd_fps == 0 || hvs_fps == 0 {
-        return skip("the frame counters do not run");
-    }
-    let fw = Target {
-        t: fw_t,
-        pv: same.pv,
-        hdmi: fw_hdmi.regs(),
-        pix_div: fw_div,
-        avi: avi.map(|_| fw_avi),
-        hvs_ctrl: hvs.channel_ctrl(ch),
-        hvs_list: hvs.list_start(ch),
-    };
-    // The firmware's picture, its top left 1280x720, while the switch is
-    // checked; vc4d's own list replaces it when it takes over.
-    let first = hvs::decode_list(hvs.generation(), &hvs.read_list(fw.hvs_list, 32)).into_iter().next();
+/// Everything for changes between the firmware's mode and 720p.
+pub struct Switch {
+    b: Blocks,
+    ch: usize,
+    fw: Target,
+    p720: Target,
+    now: Which,
+    /// The firmware's display list, and its picture cut to 720p.
+    fw_list: usize,
+    /// Frames per second in the firmware's mode: encoder, HVS channel.
+    rates: (u32, u32),
+}
+
+/// The first plane of the list at `from`, cut to the mode's size, as a
+/// list at `to`.
+fn cut_list(hvs: &Hvs, from: usize, to: usize, t: &Timing) {
+    let first = hvs::decode_list(hvs.generation(), &hvs.read_list(from, 32)).into_iter().next();
     let list = match first {
         Some(p) => hvs.list(&[Plane {
             bus: p.bus,
@@ -349,40 +329,128 @@ pub fn switch(fdt: Option<&Fdt>, hvs: &Hvs, ch: usize, same: &Same, after: After
         }]),
         None => hvs.list(&[]),
     };
-    hvs.write_dlist(SWITCH_LIST, &list);
-    let new = Target {
-        t,
-        pv,
-        hdmi: h.regs(),
-        pix_div,
-        avi,
-        hvs_ctrl: hvs.channel_ctrl_sized(ch, t.hactive, t.vactive),
-        hvs_list: SWITCH_LIST,
+    hvs.write_dlist(to, &list);
+}
+
+impl Switch {
+    /// Reads what a change needs while the firmware's mode is on the
+    /// screen; writes no mode register. `same` is that mode as vc4d
+    /// computed it, compared equal; `fw_list` is the firmware's list.
+    pub fn open(fdt: Option<&Fdt>, hvs: &Hvs, ch: usize, same: &Same, fw_list: usize) -> Result<Switch, String> {
+        let fw_t = same.timing;
+        let t = P720;
+        // `same.hdmi` also says that the HSM clock runs: without it, reading
+        // the HDMI core can hang the bus.
+        let fw_hdmi = same.hdmi.ok_or("the HDMI core's timing is not the firmware's mode, or its clock is off")?;
+        let (Ok(pv), Ok(h)) = (vc4_mode::pv2(&t), vc4_mode::hdmi_timing(&t)) else {
+            return Err("the mode does not fit the registers".into());
+        };
+        let b = Blocks::open(fdt).ok_or("registers not mapped")?;
+        let fw_div = b.a2w.rd(A2W_PLLH_PIX) & 0x1ff;
+        let pll = vc4_mode::pllh_hz(b.a2w.rd(A2W_PLLH_CTRL), b.a2w.rd(A2W_PLLH_FRAC), b.a2w.rd(A2W_PLLH_ANA1)).unwrap_or(0);
+        let div = |t: &Timing| vc4_mode::pllh_pix_div(pll, u64::from(t.pixel_khz) * 1000);
+        println!("vc4d: mode4: 720p: PLLH {pll} Hz, PLLH_PIX {fw_div}");
+        if div(&fw_t) != Some(fw_div) {
+            return Err("PLLH does not give the firmware's pixel clock as vc4d computes it".into());
+        }
+        let pix_div = div(&t).ok_or("PLLH's rate does not divide to 74.25 MHz")?;
+        let fw_avi = b.avi();
+        let sent = b.hdmi.rd(RAM_PACKET_CONFIG) & PACKET_AVI != 0;
+        let avi = if sent { vc4_mode::avi_with_vic(&fw_avi, 4) } else { None };
+        println!("vc4d: mode4: 720p: AVI packet {fw_avi:08x?}, {}", if avi.is_some() { "valid" } else { "not sent or not valid, left alone" });
+        let rates = measure(&b, hvs, ch);
+        println!("vc4d: mode4: before: {} HVS counts/s, {} encoder frames/s", rates.1, rates.0);
+        if rates.0 == 0 || rates.1 == 0 {
+            return Err("the frame counters do not run".into());
+        }
+        cut_list(hvs, fw_list, FIRMWARE_720P_LIST, &t);
+        let fw = Target {
+            t: fw_t,
+            pv: same.pv,
+            hdmi: fw_hdmi.regs(),
+            pix_div: fw_div,
+            avi: avi.map(|_| fw_avi),
+            hvs_ctrl: hvs.channel_ctrl(ch),
+        };
+        let p720 = Target { t, pv, hdmi: h.regs(), pix_div, avi, hvs_ctrl: hvs.channel_ctrl_sized(ch, t.hactive, t.vactive) };
+        Ok(Switch { b, ch, fw, p720, now: Which::Firmware, fw_list, rates })
+    }
+
+    fn target(&self, which: Which) -> &Target {
+        match which {
+            Which::Firmware => &self.fw,
+            Which::P720 => &self.p720,
+        }
+    }
+
+    /// The list with the firmware's picture in the mode set now.
+    pub fn firmware_list(&self) -> usize {
+        match self.now {
+            Which::Firmware => self.fw_list,
+            Which::P720 => FIRMWARE_720P_LIST,
+        }
+    }
+
+    /// Sets the mode and checks it. If a check fails, the mode before it is
+    /// set again and the reason returned. Until the caller writes its next
+    /// display list, the screen shows the bottom plane, cut to the mode.
+    pub fn set(&mut self, fdt: Option<&Fdt>, hvs: &Hvs, to: Which, what: &str) -> Result<(), String> {
+        let from = self.now;
+        if to == from {
+            return Ok(());
+        }
+        let ch = self.ch;
+        let hz = |t: &Timing| t.refresh_mhz().div_ceil(1000).max(1);
+        let expected = |t: &Timing| {
+            let scaled = |count: u32| count * hz(t) / hz(&self.fw.t);
+            (scaled(self.rates.0), scaled(self.rates.1))
+        };
+        let (new, old) = (self.target(to), self.target(from));
+        let before = hvs.list_start(ch);
+        cut_list(hvs, before, SWITCH_LIST, &new.t);
+        println!(
+            "vc4d: mode4: {what}: {}x{} to {}x{}, switching (screen blank for a moment)",
+            old.t.hactive, old.t.vactive, new.t.hactive, new.t.vactive
+        );
+        apply(&self.b, hvs, ch, new, SWITCH_LIST, &old.t);
+        if let Err(why) = verify(&self.b, hvs, ch, fdt, new, expected(&new.t), what) {
+            println!("vc4d: mode4: restore: {what} failed its checks, back to the mode before");
+            apply(&self.b, hvs, ch, old, before, &new.t);
+            let _ = verify(&self.b, hvs, ch, fdt, old, expected(&old.t), "restore");
+            return Err(why);
+        }
+        self.now = to;
+        Ok(())
+    }
+}
+
+/// Step 2, at the start (the opt-in): 720p, then back unless kept. Returns
+/// the switch for later changes, if this board and mode allow them.
+pub fn at_start(fdt: Option<&Fdt>, hvs: &Hvs, ch: usize, same: &Same, after: After) -> Option<Switch> {
+    println!(
+        "vc4d: mode4: 720p: from the firmware's {}x{}@{} to 1280x720@60 on channel {ch} ({after:?})",
+        same.timing.hactive,
+        same.timing.vactive,
+        same.timing.refresh_mhz() / 1000
+    );
+    let mut switch = match Switch::open(fdt, hvs, ch, same, hvs.list_start(ch)) {
+        Ok(switch) => switch,
+        Err(why) => {
+            println!("vc4d: mode4: 720p: skipped, {why}");
+            return None;
+        }
     };
-    let hz = |t: &Timing| t.refresh_mhz().div_ceil(1000).max(1);
-    let scaled = |count: u32| count * hz(&t) / hz(&fw_t);
-    println!("vc4d: mode4: 720p: switching (screen blank for a moment)");
-    apply(&b, hvs, ch, &new, &fw_t);
-    let good = verify(&b, hvs, ch, fdt, &new, (scaled(hd_fps), scaled(hvs_fps)), "720p");
-    let restore = |why: &str| {
-        println!("vc4d: mode4: restore: {why}, back to the firmware's mode");
-        apply(&b, hvs, ch, &fw, &t);
-        verify(&b, hvs, ch, fdt, &fw, (hd_fps, hvs_fps), "restore")
-    };
-    if !good {
-        restore("720p failed its checks");
-        return false;
+    if switch.set(fdt, hvs, Which::P720, "720p").is_err() {
+        return Some(switch);
     }
     match after {
-        After::Keep => {
-            println!("vc4d: mode4: 720p: kept (keep), the desktop starts at 1280x720");
-            true
-        }
+        After::Keep => println!("vc4d: mode4: 720p: kept (keep), the desktop starts at 1280x720"),
         After::Restore(secs) => {
             println!("vc4d: mode4: 720p: holding for {secs} s");
             thread::sleep(Duration::from_secs(secs));
-            restore(&format!("{secs} s are over"));
-            false
+            println!("vc4d: mode4: restore: {secs} s are over, back to the firmware's mode");
+            let _ = switch.set(fdt, hvs, Which::Firmware, "restore");
         }
     }
+    Some(switch)
 }
