@@ -128,13 +128,13 @@ fn hdmi0_region(fdt: &Fdt, name: &str) -> Option<*mut u32> {
 }
 
 #[derive(Clone, Copy)]
-struct Regs(*mut u32);
+pub(crate) struct Regs(pub(crate) *mut u32);
 
 impl Regs {
-    fn rd(self, offset: usize) -> u32 {
+    pub(crate) fn rd(self, offset: usize) -> u32 {
         unsafe { self.0.add(offset / 4).read_volatile() }
     }
-    fn wr(self, offset: usize, value: u32) {
+    pub(crate) fn wr(self, offset: usize, value: u32) {
         unsafe { self.0.add(offset / 4).write_volatile(value) }
     }
 }
@@ -209,7 +209,7 @@ enum Target<'a> {
     Firmware(&'a Saved),
 }
 
-fn frame_ms(t: &Timing) -> u64 {
+pub(crate) fn frame_ms(t: &Timing) -> u64 {
     1_000_000 / u64::from(t.refresh_mhz().max(1000)) + 1
 }
 
