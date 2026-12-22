@@ -381,11 +381,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         scheme.adapter_mut().flush();
                         on_vblank += u64::from(!scheme.adapter_mut().flip_pending());
                     }
-                    if [60, 600, 6000, 60000].contains(&v.count) {
+                    if [60, 600, 3000, 6000, 12000, 18000, 24000, 60000].contains(&v.count) {
                         println!(
                             "vc4d: vblank: {} interrupts; flips shown on the interrupt {on_vblank}, on the timer {on_timer}",
                             v.count
                         );
+                        if let Some(flip) = &scheme.adapter_mut().flip {
+                            println!(
+                                "vc4d: flip: {} copies, {} MB, {} deferred, {} changed before flush",
+                                flip.copies,
+                                flip.bytes >> 20,
+                                flip.deferred,
+                                flip.raced
+                            );
+                        }
                     }
                 }
             }
