@@ -103,6 +103,23 @@ fn clip(r: Rect, width: u32, height: u32) -> Rect {
     (x, y, r.2.min(width - x), r.3.min(height - y))
 }
 
+/// Copies the rectangle `r` (pixels, 4 bytes each) from `src` to `dst`.
+///
+/// # Safety
+/// Both buffers must hold the rectangle with their pitches.
+unsafe fn copy_rect(src: *const u8, src_pitch: usize, dst: *mut u8, dst_pitch: usize, r: Rect) {
+    let (x, y, w, h) = r;
+    for row in y as usize..(y + h) as usize {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                src.add(row * src_pitch + x as usize * 4),
+                dst.add(row * dst_pitch + x as usize * 4),
+                w as usize * 4,
+            );
+        }
+    }
+}
+
 /// A client frame waiting to be copied: its buffer and what changed.
 #[derive(Debug)]
 struct Pending {
@@ -111,6 +128,9 @@ struct Pending {
     width: u32,
     height: u32,
     changed: Rect,
+    /// The frame was taken into `Flip::stage` while the client's
+    /// dirty_framebuffer call ran: copy from there, not from `src`.
+    staged: bool,
 }
 
 /// Double buffering for the primary plane. Clients (fbcond, Orbital) draw
@@ -141,12 +161,33 @@ pub struct Flip {
     /// damage. So a client never waits, and a burst of damage (console
     /// scrolling) becomes one copy per frame.
     pending: Option<Pending>,
+    /// A copy, in normal memory, of what a deferred frame needs, taken
+    /// while the client's dirty_framebuffer call runs. The client draws the
+    /// next frame into its buffer right after that call (Orbital first fills
+    /// the damaged rectangle with the background colour, then draws the
+    /// windows), so reading its buffer later, in flush, could catch a half
+    /// drawn frame: the picture flickers (redox-rpi#1358).
+    stage: Vec<u8>,
     /// Copies done and bytes copied, for the log.
     pub copies: u64,
     pub bytes: u64,
 }
 
 impl Flip {
+    /// What copy_pending copies for `p` into the buffer behind the shown
+    /// one: everything if it last copied from another client buffer, else
+    /// what changed now and in the frame before (which it lacks).
+    fn region(&self, p: &Pending) -> Rect {
+        let back = 1 - self.front;
+        let full = (0, 0, p.width, p.height);
+        let region = if self.synced[back] != p.src.ptr.as_ptr().cast::<u8>() as usize {
+            full
+        } else {
+            union(p.changed, self.last)
+        };
+        clip(region, p.width, p.height)
+    }
+
     /// Two buffers of the screen's size in contiguous memory, or None.
     pub fn new(width: u32, height: u32) -> Option<Flip> {
         let a = Vc4Buffer::new(width as usize, height as usize);
@@ -161,6 +202,7 @@ impl Flip {
             last: (0, 0, 0, 0),
             flip_frame: 0,
             pending: None,
+            stage: Vec::new(),
             copies: 0,
             bytes: 0,
         })
@@ -272,21 +314,35 @@ impl Vc4Adapter {
         let (width, height) = (fb.width.min(screen_w), fb.height.min(screen_h));
         let full = (0, 0, width, height);
         let changed = damage.map_or(full, |d| clip((d.x, d.y, d.width, d.height), width, height));
+        let flip_frame = self.flip.as_ref()?.flip_frame;
+        let defer = !self.fake
+            && self.primary.is_some()
+            && (self.list_pending || self.hvs.frame_count(self.channel.index) == flip_frame);
         let flip = self.flip.as_mut()?;
         let changed = match &flip.pending {
             Some(p) if Arc::ptr_eq(&p.src, &fb.buffer) => union(p.changed, changed),
             Some(_) => full,
             None => changed,
         };
-        flip.pending = Some(Pending { src: fb.buffer.clone(), pitch: fb.pitch, width, height, changed });
-        let flip_frame = flip.flip_frame;
-        if !self.fake
-            && self.primary.is_some()
-            && (self.list_pending || self.hvs.frame_count(self.channel.index) == flip_frame)
-        {
-            crate::trace::event("defer", changed, 0);
+        let mut pending = Pending { src: fb.buffer.clone(), pitch: fb.pitch, width, height, changed, staged: false };
+        if defer {
+            // The client's frame is complete only during this call: take
+            // what copy_pending will need into the stage now.
+            let region = flip.region(&pending);
+            let len = pending.pitch as usize * height as usize;
+            if flip.stage.len() < len {
+                flip.stage.resize(len, 0);
+            }
+            let pitch = pending.pitch as usize;
+            let src = pending.src.ptr.as_ptr().cast::<u8>();
+            let copy_start = std::time::Instant::now();
+            unsafe { copy_rect(src, pitch, flip.stage.as_mut_ptr(), pitch, region) };
+            crate::trace::event("defer", region, copy_start.elapsed().as_micros() as u64);
+            pending.staged = true;
+            flip.pending = Some(pending);
             return self.primary.clone();
         }
+        flip.pending = Some(pending);
         self.copy_pending()
     }
 
@@ -297,23 +353,15 @@ impl Vc4Adapter {
         let flip = self.flip.as_mut()?;
         let p = flip.pending.take()?;
         let back = 1 - flip.front;
-        let full = (0, 0, p.width, p.height);
         let src = p.src.ptr.as_ptr().cast::<u8>();
-        let region = if flip.synced[back] != src as usize { full } else { union(p.changed, flip.last) };
+        let region = flip.region(&p);
+        let from = if p.staged { flip.stage.as_ptr() } else { src.cast_const() };
         let dst_buf = flip.bufs[back].clone();
         let dst = dst_buf.ptr.as_ptr().cast::<u8>();
         let dst_pitch = screen_w as usize * 4;
-        let (x, y, w, h) = clip(region, p.width, p.height);
+        let (x, y, w, h) = region;
         let copy_start = std::time::Instant::now();
-        for row in y..y + h {
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    src.add(row as usize * p.pitch as usize + x as usize * 4),
-                    dst.add(row as usize * dst_pitch + x as usize * 4),
-                    w as usize * 4,
-                );
-            }
-        }
+        unsafe { copy_rect(from, p.pitch as usize, dst, dst_pitch, region) };
         crate::trace::event("copy", (x, y, w, h), copy_start.elapsed().as_micros() as u64);
         flip.synced[back] = src as usize;
         flip.last = p.changed;
