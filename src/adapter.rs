@@ -106,6 +106,23 @@ fn clip(r: Rect, width: u32, height: u32) -> Rect {
     (x, y, r.2.min(width - x), r.3.min(height - y))
 }
 
+/// Whether the top, middle or bottom row of rectangle `r` differs between
+/// `a` and `b` (same pitch): a cheap sample, for the log.
+///
+/// # Safety
+/// Both buffers must hold the rectangle with the pitch.
+unsafe fn rows_differ(a: *const u8, b: *const u8, pitch: usize, r: Rect) -> bool {
+    let (x, y, w, h) = r;
+    if w == 0 || h == 0 {
+        return false;
+    }
+    [y, y + h / 2, y + h - 1].iter().any(|&row| {
+        let start = row as usize * pitch + x as usize * 4;
+        let len = w as usize * 4;
+        unsafe { std::slice::from_raw_parts(a.add(start), len) != std::slice::from_raw_parts(b.add(start), len) }
+    })
+}
+
 /// Copies the rectangle `r` (pixels, 4 bytes each) from `src` to `dst`.
 ///
 /// # Safety
@@ -174,6 +191,11 @@ pub struct Flip {
     /// Copies done and bytes copied, for the log.
     pub copies: u64,
     pub bytes: u64,
+    /// Deferred frames, and those whose client buffer had changed again by
+    /// the time flush copied them (sampled rows): without the stage these
+    /// would have shown a frame the client was still drawing.
+    pub deferred: u64,
+    pub raced: u64,
 }
 
 impl Flip {
@@ -206,6 +228,8 @@ impl Flip {
             flip_frame: 0,
             pending: None,
             stage: Vec::new(),
+            deferred: 0,
+            raced: 0,
             copies: 0,
             bytes: 0,
         })
@@ -381,6 +405,7 @@ impl Vc4Adapter {
             unsafe { copy_rect(src, pitch, flip.stage.as_mut_ptr(), pitch, region) };
             crate::trace::event("defer", region, copy_start.elapsed().as_micros() as u64);
             pending.staged = true;
+            flip.deferred += 1;
             flip.pending = Some(pending);
             return self.primary.clone();
         }
@@ -398,6 +423,10 @@ impl Vc4Adapter {
         let src = p.src.ptr.as_ptr().cast::<u8>();
         let region = flip.region(&p);
         let from = if p.staged { flip.stage.as_ptr() } else { src.cast_const() };
+        if p.staged && unsafe { rows_differ(src, flip.stage.as_ptr(), p.pitch as usize, region) } {
+            flip.raced += 1;
+            crate::trace::event("raced", region, 0);
+        }
         let dst_buf = flip.bufs[back].clone();
         let dst = dst_buf.ptr.as_ptr().cast::<u8>();
         let dst_pitch = screen_w as usize * 4;
@@ -459,7 +488,13 @@ impl Vc4Adapter {
         self.update();
         if let Some(flip) = &mut self.flip {
             if self.log_lists && flip.copies % 600 == 1 {
-                println!("vc4d: flip: {} copies, {} MB", flip.copies, flip.bytes >> 20);
+                println!(
+                    "vc4d: flip: {} copies, {} MB, {} deferred, {} changed before flush",
+                    flip.copies,
+                    flip.bytes >> 20,
+                    flip.deferred,
+                    flip.raced
+                );
             }
         }
     }
