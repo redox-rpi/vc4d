@@ -28,11 +28,14 @@
 // at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
-// without it vc4d only compares. On the Pi 4 and 400 the EDID read is
-// opt-in (VC4D_EDID=on or /etc/vc4d-edid-on; HDMI0's own I2C controller,
-// ddcbus/src/stb.rs); vc4d then compares pixel valve 2 and the HDMI0 timing for
+// without it vc4d only compares. On the Pi 4 and 400 vc4d reads the EDID
+// over HDMI0's own I2C controller (ddcbus/src/stb.rs; VC4D_EDID=off or
+// /etc/vc4d-edid-off skips it), compares pixel valve 2 and the HDMI0 timing for
 // the preferred mode with the firmware's, and with VC4D_MODE=write or
 // /etc/vc4d-mode-write writes them itself when they match (redox-rpi#671).
+// When the firmware shows another mode than the monitor's preferred one,
+// vc4d switches to the preferred mode and keeps it (mode720.rs, vc4d#66);
+// VC4D_MODE=firmware or /etc/vc4d-mode-firmware keeps the firmware's mode.
 // VC4D_MODE=720p (or /etc/vc4d-mode-720p) switches to 1280x720 and back
 // (BCM2711: mode720.rs, redox-rpi#671 step 4; BCM2837: mode720_bcm2837.rs,
 // redox-rpi#824 step 2).
@@ -119,18 +122,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let dtb = std::fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let fdt = Fdt::new(&dtb).ok();
     let generation = fdt.as_ref().map_or(Gen::Vc4, hvs_generation);
-    // On the BCM2711 the EDID read is opt-in (VC4D_EDID=on, redox-rpi#671
-    // step 1): it takes the DDC bus from the firmware's auto-i2c engine.
+    // On the BCM2711 the EDID read takes the DDC bus from the firmware's
+    // auto-i2c engine (redox-rpi#671 step 1). It is on by default since
+    // vc4d#66, for the monitor's native mode; VC4D_EDID=off or
+    // /etc/vc4d-edid-off leaves the bus to the firmware.
     let vc5 = generation == Gen::Vc5;
-    let edid_on =
-        env::var("VC4D_EDID").is_ok_and(|v| v == "on") || std::path::Path::new("/etc/vc4d-edid-on").exists();
+    let edid_off =
+        env::var("VC4D_EDID").is_ok_and(|v| v == "off") || std::path::Path::new("/etc/vc4d-edid-off").exists();
     if vc5 {
         println!(
-            "vc4d: BCM2711, HVS5: the firmware's mode, no mode registers{}",
-            if edid_on { "" } else { ", no EDID (VC4D_EDID=on or /etc/vc4d-edid-on reads it)" }
+            "vc4d: BCM2711, HVS5{}",
+            if edid_off { ", no EDID (VC4D_EDID=off or /etc/vc4d-edid-off): the firmware's mode" } else { "" }
         );
     }
-    let bus = if env::var("VC4D_EDID").is_ok_and(|v| v == "off") || (vc5 && !edid_on) {
+    let bus = if edid_off {
         None
     } else {
         vc4_ddcbus::open_bus(fdt.as_ref(), vc5)
@@ -147,7 +152,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         } else {
             println!("vc4d: ddc: off (VC4D_DDCCI=off)");
         }
-    } else if vc5 && ddcci && !env::var("VC4D_EDID").is_ok_and(|v| v == "off") {
+    } else if vc5 && ddcci {
         println!("vc4d: ddc: /scheme/ddc opens HDMI0's DDC bus at its first use");
         let opener: vc4_ddcbus::scheme::Opener = Box::new(|| {
             let dtb = std::fs::read("/scheme/kernel.dtb").map_err(|err| format!("no devicetree: {err}"))?;
@@ -267,6 +272,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 }
                 None => println!("vc4d: mode5: 720p: skipped, the firmware's mode registers differ from vc4d's"),
             }
+        } else if same.is_none() && mode720::native_wanted() {
+            // vc4d#66: the monitor's preferred mode, when the firmware
+            // shows another one (or the same size at another rate).
+            if mode720::native(fdt, &hvs, channel.index, edid) {
+                channel = hvs.channel(channel.index).unwrap_or(channel);
+            }
+        } else if same.is_none() {
+            println!("vc4d: mode5: native: off (VC4D_MODE=firmware or /etc/vc4d-mode-firmware), the firmware's mode stays");
         }
     }
     println!(

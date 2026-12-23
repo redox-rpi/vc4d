@@ -24,9 +24,10 @@
 // meets the firmware's fails as a missing acknowledge or a timeout. vc4d
 // opens its bus at the start and does not retry (start).
 //
-// VC4D_DDCCI=off leaves the scheme out. On the BCM2711 the bus is only
-// opened when the EDID is read (VC4D_EDID=on or /etc/vc4d-edid-on), since
-// that takes it from the firmware's auto-i2c engine.
+// VC4D_DDCCI=off leaves the scheme out. On the BCM2711 vc4d opens the bus
+// at the start for the EDID read; with VC4D_EDID=off or /etc/vc4d-edid-off
+// it serves the scheme lazily (start_lazy), since opening the bus takes it
+// from the firmware's auto-i2c engine.
 
 use std::collections::BTreeMap;
 use std::thread;
