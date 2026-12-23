@@ -22,9 +22,15 @@ same on any monitor. The
 names the inputs ("Mac", "Pi 400"); the names are kept per user in
 `~/.config/monitor-inputs`. Root and the
 members of the group `display` may use them. It
-needs DDC/CI switched on in the monitor's menu, and on the Pi 4 and 400
-vc4d's EDID read (`/etc/vc4d-edid-on`), which hands the bus to vc4d
+needs DDC/CI switched on in the monitor's menu
 ([redox-rpi#913](https://github.com/redox-rpi/redox-rpi/issues/913)).
+
+On the Pi 4 and 400 vc4d reads the monitor's EDID at the start and
+switches to its preferred mode when the firmware chose another one
+([vc4d#66](https://github.com/redox-rpi/vc4d/issues/66)).
+`/etc/vc4d-mode-firmware` keeps the firmware's mode;
+`/etc/vc4d-edid-off` also skips the EDID read and leaves the DDC bus
+to the firmware until the first `ddc` command.
 
 How each part works, and what it does not do yet, is in the header of its
 source file and in the plan issues:
