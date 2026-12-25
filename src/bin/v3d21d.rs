@@ -32,8 +32,17 @@
 //   textures; their BOs and parameters are checked as Linux's reloc_tex().
 //   Full-resolution loads, multisampling, sync objects and perfmon are
 //   refused.
-// - A job that does not end within a second resets V3D (the GRAFX power
-//   domain off and on, as Linux's vc4_reset()) and answers EIO.
+// - Hangcheck as Linux's vc4_hangcheck_elapsed() since its GFXH-16 fix
+//   (Linux af1cf92e8617): every 100 ms the daemon looks whether the job's
+//   control list address (CT0CA, CT1CA) moved. The first look without
+//   progress clears the slice instruction and uniforms caches, which can
+//   break the QPU icache livelock of erratum GFXH-16; a second one resets
+//   V3D (the GRAFX power domain off and on, as Linux's vc4_reset()) and
+//   answers EIO. A job that keeps moving may run up to 10 s.
+// - GFXH-16 (Linux c0e1ed41ad86): each shader's code starts at one of four
+//   offsets, 256 bytes apart, in its BO, cycled per client, so the shaders
+//   of one slice's four QPUs do not all map to the same icache sets. The
+//   shader record gets the code's address; the bytes before it are zero.
 //
 // Jobs run one at a time and to the end inside SUBMIT_CL, so WAIT_SEQNO
 // and WAIT_BO never wait. The daemon waits for the end of the bin and the
@@ -115,7 +124,16 @@ const MAP_ID_SHIFT: u32 = 32;
 const MAX_BO: usize = 16 << 20;
 /// 4096 instructions, as qpu.rs allows.
 const MAX_SHADER: usize = 4096 * 8;
-const JOB_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often a running job is checked for progress (vc4_queue_hangcheck()).
+const HANGCHECK: Duration = Duration::from_millis(100);
+/// The longest a job may run while it makes progress.
+const JOB_LIMIT: Duration = Duration::from_secs(10);
+/// vc4_regs.h V3D_SLCACTL: the ICC and UCC fields, all four slices.
+const V3D_SLCACTL_ICC_UCC: u32 = 0x0f0f;
+/// GFXH-16: shader code starts at one of SHADER_OFFSETS offsets,
+/// SHADER_OFFSET_STEP bytes apart (one per QPU of a slice).
+const SHADER_OFFSET_STEP: usize = 256;
+const SHADER_OFFSETS: u32 = 4;
 /// Tile allocation memory for the binner's further blocks, per job.
 const BIN_OVERFLOW: u32 = 256 * 1024;
 
@@ -214,6 +232,8 @@ struct Bo {
     size: u32,
     /// Set for a shader BO: what the check found, per stage.
     fragment: Option<ShaderInfo>,
+    /// Where a shader BO's code starts (GFXH-16); 0 for other BOs.
+    code: usize,
     vertex: Option<ShaderInfo>,
 }
 
@@ -223,6 +243,11 @@ impl Bo {
     }
     fn is_shader(&self) -> bool {
         self.fragment.is_some() || self.vertex.is_some()
+    }
+    /// The BO as a job sees it: a shader BO from its code on.
+    fn job(&self, shader: Option<ShaderInfo>) -> cl::Bo<'_> {
+        let at = self.code;
+        cl::Bo { bus: self.bus() + at as u32, size: self.size, data: &self.mem[at..at + self.size as usize], shader }
     }
 }
 
@@ -235,6 +260,8 @@ fn alloc(bytes: usize) -> std::result::Result<Dma<[u8]>, String> {
 struct Client {
     bos: BTreeMap<u32, Bo>,
     next: u32,
+    /// Shader BOs created, for the code offset of the next one.
+    shaders: u32,
 }
 
 enum Handle {
@@ -253,15 +280,21 @@ struct Waited {
     stale: u32,
     /// Looks at the frame counter without an interrupt.
     spins: u32,
+    /// Slice cache clears after a hangcheck without progress (GFXH-16).
+    clears: u32,
 }
 
 impl Display for Waited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.spins > 0 {
-            write!(f, "{} us (spin, {} looks)", self.time.as_micros(), self.spins)
+            write!(f, "{} us (spin, {} looks)", self.time.as_micros(), self.spins)?;
         } else {
-            write!(f, "{} us ({} interrupt, {} timer, {} stale wakeups)", self.time.as_micros(), self.irqs, self.timers, self.stale)
+            write!(f, "{} us ({} interrupt, {} timer, {} stale wakeups)", self.time.as_micros(), self.irqs, self.timers, self.stale)?;
         }
+        if self.clears > 0 {
+            write!(f, ", {} slice cache clear(s)", self.clears)?;
+        }
+        Ok(())
     }
 }
 
@@ -367,10 +400,13 @@ impl Gpu {
     }
 
     /// Waits until the frame counter `reg` leaves `from`: on the
-    /// interrupt with the fallback timer, or spinning without one.
-    fn wait(&mut self, reg: usize, from: u32) -> Option<Waited> {
+    /// interrupt with the fallback timer, or spinning without one. Every
+    /// HANGCHECK it looks whether the control list address `ca` moved;
+    /// Err after two looks without progress, or after JOB_LIMIT.
+    fn wait(&mut self, job: u64, phase: &str, reg: usize, from: u32, ca: usize) -> std::result::Result<Waited, String> {
         let start = Instant::now();
-        let mut w = Waited { time: Duration::ZERO, irqs: 0, timers: 0, stale: 0, spins: 0 };
+        let mut w = Waited { time: Duration::ZERO, irqs: 0, timers: 0, stale: 0, spins: 0, clears: 0 };
+        let (mut checked, mut last_ca, mut cleared) = (start, self.v3d.read(ca), false);
         loop {
             if self.v3d.read(reg) & 0xff != from {
                 w.time = start.elapsed();
@@ -378,10 +414,28 @@ impl Gpu {
                 // the controller keeps the line masked for the next phase
                 // (Pi test 984).
                 self.ack();
-                return Some(w);
+                if w.clears > 0 {
+                    say(&format!("job {job}: {phase} ended after the slice cache clear (GFXH-16), {} us", w.time.as_micros()));
+                }
+                return Ok(w);
             }
-            if start.elapsed() > JOB_TIMEOUT {
-                return None;
+            if start.elapsed() > JOB_LIMIT {
+                return Err(format!("the {phase} job did not end within {} s: {}", JOB_LIMIT.as_secs(), self.state()));
+            }
+            if checked.elapsed() >= HANGCHECK {
+                checked = Instant::now();
+                let now = self.v3d.read(ca);
+                if now != last_ca {
+                    (last_ca, cleared) = (now, false);
+                } else if !cleared {
+                    // vc4_hangcheck_elapsed(): GFXH-16, then look again.
+                    self.v3d.write(V3D_SLCACTL, V3D_SLCACTL_ICC_UCC);
+                    cleared = true;
+                    w.clears += 1;
+                    say(&format!("job {job}: {phase} made no progress for {} ms: slice instruction and uniforms caches cleared (GFXH-16)", HANGCHECK.as_millis()));
+                } else {
+                    return Err(format!("the {phase} job made no progress for {} ms, also after the slice cache clear: {}", 2 * HANGCHECK.as_millis(), self.state()));
+                }
             }
             let Some(irq) = self.irq.as_mut() else {
                 w.spins += 1;
@@ -440,15 +494,11 @@ impl Gpu {
         let (bfc, rfc) = (self.v3d.read(V3D_BFC) & 0xff, self.v3d.read(V3D_RFC) & 0xff);
         self.v3d.write(V3D_CT0CA, bcl.0);
         self.v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
-        let Some(bin) = self.wait(V3D_BFC, bfc) else {
-            return Err(format!("the bin job did not flush within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
-        };
+        let bin = self.wait(job, "bin", V3D_BFC, bfc, V3D_CT0CA)?;
         let after_bin = errstat(self.v3d.read(V3D_ERRSTAT));
         self.v3d.write(V3D_CT1CA, rcl.0);
         self.v3d.write(V3D_CT1EA, rcl.0 + rcl.1);
-        let Some(render) = self.wait(V3D_RFC, rfc) else {
-            return Err(format!("the render job did not end within {} ms: {}", JOB_TIMEOUT.as_millis(), self.state()));
-        };
+        let render = self.wait(job, "render", V3D_RFC, rfc, V3D_CT1CA)?;
         let after_render = errstat(self.v3d.read(V3D_ERRSTAT));
         debug(&format!("job {job}: bin {bin}, render {render}; ERRSTAT before {before}, after bin {after_bin}, after render {after_render}; clock: {clock}"));
         Ok(JobTimes { job, bin, render, errstat: after_render, clock })
@@ -628,7 +678,7 @@ impl V3d21 {
                     return Err(refuse(id, "CREATE_BO", format!("size {size}, flags {flags:#x}"), EINVAL));
                 }
                 let mem = alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?;
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None })?;
+                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None, code: 0 })?;
                 p[8..12].copy_from_slice(&handle.to_le_bytes());
                 Ok(0)
             }
@@ -655,10 +705,14 @@ impl V3d21 {
                     stats(id, |st| *st.refused.entry(EINVAL).or_insert(0) += 1);
                     dump(id, "CREATE_SHADER_BO", p);
                 }
-                let mut mem = alloc(size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
-                mem[..size].copy_from_slice(code);
+                // GFXH-16: the code at one of four offsets, cycled per client.
+                let client = self.client(id)?;
+                let at = (client.shaders % SHADER_OFFSETS) as usize * SHADER_OFFSET_STEP;
+                client.shaders = client.shaders.wrapping_add(1);
+                let mut mem = alloc(at + size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
+                mem[at..at + size].copy_from_slice(code);
                 let info = fragment.as_ref().or(vertex.as_ref()).map(|i| (i.instructions, i.uniforms)).unwrap_or_default();
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied() })?;
+                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied(), code: at })?;
                 debug(&format!(
                     "client {id}: shader BO {handle}: {} instructions, {} uniform(s), fragment shader {}, vertex shader {}",
                     info.0,
@@ -830,7 +884,7 @@ impl V3d21 {
         let mut recs = uapi::gl_recs_from_streams(&states, &s.shader_rec, &s.uniforms, &shader_of).map_err(bad)?;
         let mut bos: Vec<cl::Bo> = own
             .iter()
-            .map(|b| cl::Bo { bus: b.bus(), size: b.size, data: &b.mem[..b.size as usize], shader: b.fragment.or(b.vertex) })
+            .map(|b| b.job(b.fragment.or(b.vertex)))
             .collect();
         // A BO that passed both checks stands as its fragment shader in
         // the list; as a vertex or coordinate shader it gets a second entry.
@@ -840,7 +894,7 @@ impl V3d21 {
                     && b.fragment.is_some()
                     && b.vertex.is_some()
                 {
-                    bos.push(cl::Bo { bus: b.bus(), size: b.size, data: &b.mem[..b.size as usize], shader: b.vertex });
+                    bos.push(b.job(b.vertex));
                     *index = bos.len() as u32 - 1;
                 }
             }
@@ -939,7 +993,7 @@ impl SchemeSync for V3d21 {
             DEBUG.store(true, Ordering::Relaxed);
             say(&format!("{DEBUG_FILE} found: debug logging from now on"));
         }
-        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1 }));
+        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1, shaders: 0 }));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
     }
 
