@@ -544,21 +544,14 @@ pub const fn unif_reset(reg: u64) -> u64 {
 }
 /// FLAT_COLOUR behind a branch: the block after it resets the uniforms
 /// address (uniform 0, the stream address at submit time) and then reads
-/// the colour (uniform 1). Two instructions pass between the reset and
-/// the read, as the uniform FIFO refills.
-pub const BRANCHY_COLOUR: [u64; 11] = [
-    branch(0),
-    nop(SIG_NONE),
-    nop(SIG_NONE),
-    nop(SIG_NONE),
-    ldi(0, false, 4),
-    unif_reset(0),
-    nop(SIG_NONE),
-    nop(SIG_WAIT_FOR_SCOREBOARD),
-    alu(SIG_PROG_END, W_TLB_COLOR_ALL, R_UNIF, MUX_A),
-    nop(SIG_NONE),
-    nop(SIG_SCOREBOARD_UNLOCK),
-];
+/// the colour (uniform 1), `gap` instructions after the reset.
+pub fn branchy_colour(gap: usize) -> Vec<u64> {
+    let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), unif_reset(0)];
+    code.extend(std::iter::repeat_n(nop(SIG_NONE), gap.saturating_sub(1)));
+    code.push(nop(SIG_WAIT_FOR_SCOREBOARD));
+    code.extend([alu(SIG_PROG_END, W_TLB_COLOR_ALL, R_UNIF, MUX_A), nop(SIG_NONE), nop(SIG_SCOREBOARD_UNLOCK)]);
+    code
+}
 pub const fn ldi(waddr: u64, file_b: bool, imm: u32) -> u64 {
     (SIG_LOAD_IMM << 60) | (1 << 49) | ((file_b as u64) << 44) | (waddr << 38) | (W_NOP << 32) | imm as u64
 }
@@ -855,7 +848,7 @@ mod tests {
         // A branch whose next block starts after the program end.
         let late = [nop(SIG_PROG_END), branch(0), nop(SIG_NONE), nop(SIG_NONE)];
         assert!(validate(&bytes(&late)).is_err());
-        let info = validate(&bytes(&BRANCHY_COLOUR)).unwrap();
+        let info = validate(&bytes(&branchy_colour(2))).unwrap();
         assert_eq!((info.uniforms, info.unif_addr()), (2, &[0u16][..]));
     }
 }

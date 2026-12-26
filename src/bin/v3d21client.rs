@@ -223,17 +223,21 @@ fn draw(dev: &Dev, sc: &Scene, check_only: bool, what: &str) -> bool {
 }
 
 /// The triangle with a fragment shader that branches and then resets the
-/// uniforms address (qpu::BRANCHY_COLOUR): the colour only comes out right
-/// if v3d21d put the uniform stream's address into uniform 0.
-fn draw_branchy(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
-    let fs = dev.create_shader_bo(&qpu::bytes(&qpu::BRANCHY_COLOUR)).map_err(e("branching fragment shader"))?;
+/// uniforms address (qpu::branchy_colour): the colour only comes out right
+/// if v3d21d put the uniform stream's address into uniform 0. The colour
+/// read comes `gap` instructions after the reset.
+fn draw_branchy(dev: &Dev, sc: &Scene, check_only: bool, gap: usize, with_branch: bool) -> Result<bool, String> {
+    // Without the branch (and its delay slots): the reset alone.
+    let code = qpu::branchy_colour(gap);
+    let code = if with_branch { &code[..] } else { &code[4..] };
+    let fs = dev.create_shader_bo(&qpu::bytes(code)).map_err(e("branching fragment shader"))?;
     let mut s = job(sc);
     s.bo_handles[0] = fs;
     let mut rec = cl::gl_triangle_rec(0, 3, 4, 2, TRIANGLE);
     rec.fs_uniforms = vec![0, TRIANGLE];
     (s.shader_rec, s.uniforms) = (Vec::new(), Vec::new());
     uapi::gl_rec_to_streams(&rec, &mut s.shader_rec, &mut s.uniforms);
-    let ok = draw_job(dev, sc, &s, check_only, "triangle with a branching fragment shader");
+    let ok = draw_job(dev, sc, &s, check_only, &format!("triangle with a {} fragment shader, colour read {gap} after the uniforms address reset", if with_branch { "branching" } else { "non-branching" }));
     let _ = dev.close_bo(fs);
     Ok(ok)
 }
@@ -257,12 +261,24 @@ fn draw_job(dev: &Dev, sc: &Scene, s: &uapi::SubmitCl, check_only: bool, what: &
     let (w, h) = (sc.width, sc.height);
     let pixel = |x: u32, y: u32| u32_at(fb, ((y * w + x) * 4) as usize);
     let (mut tri, mut clear, mut other) = (0u64, 0u64, 0u64);
-    for p in fb[..(w * h * 4) as usize].chunks_exact(4) {
+    // The colours that are neither, with their count and first pixel.
+    let mut odd: Vec<(u32, u64, u32, u32)> = Vec::new();
+    for (i, p) in fb[..(w * h * 4) as usize].chunks_exact(4).enumerate() {
         match u32_at(p, 0) {
             TRIANGLE => tri += 1,
             CLEAR => clear += 1,
-            _ => other += 1,
+            c => {
+                other += 1;
+                match odd.iter_mut().find(|o| o.0 == c) {
+                    Some(o) => o.1 += 1,
+                    None if odd.len() < 6 => odd.push((c, 1, i as u32 % w, i as u32 / w)),
+                    None => {}
+                }
+            }
         }
+    }
+    for (c, n, x, y) in &odd {
+        say(&format!("{what}: other colour {c:#010x}: {n} pixel(s), first at {x},{y}"));
     }
     let area = u64::from(w * 3 / 4) * u64::from(h * 3 / 4) / 2;
     let ok = tri.abs_diff(area) * 50 <= area && other == 0 && pixel(w / 2, h * 5 / 8) == TRIANGLE && pixel(1, 1) == CLEAR && pixel(w - 2, 1) == CLEAR;
@@ -493,7 +509,10 @@ fn main() {
         let branches = dev.param(uapi::PARAM_SUPPORTS_BRANCHES).map_err(|e| format!("GET_PARAM: {}", errno_name(e)))?;
         say(&format!("{}: shader branches supported: {branches}", if branches == 1 { "PASS" } else { "FAIL" }));
         ok &= branches == 1;
-        ok &= draw_branchy(&dev, &sc, check_only)?;
+        for gap in [2, 3, 4, 6] {
+            ok &= draw_branchy(&dev, &sc, check_only, gap, true)?;
+        }
+        ok &= draw_branchy(&dev, &sc, check_only, 2, false)?;
         ok &= draw(&dev, &sc, check_only, "triangle after the refused calls");
         Ok(ok)
     };
