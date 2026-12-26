@@ -12,7 +12,9 @@
 // a BO handle of another open file, a writable mapping of a shader BO, a
 // shader BO as the render target, a shader that fails the check, a branch
 // in the bin list, an index past the vertex BO, a closed BO, a render
-// target too small, sync objects.
+// target too small, sync objects, a plain BO as a shader, a BO index equal
+// to the handle count. A shader BO mapping made writable with mprotect
+// (if the kernel allows it) must not change what V3D runs.
 //
 //   v3d21client [--width W] [--height H] [--loops N] [--check-only]
 //
@@ -262,7 +264,7 @@ fn refused(what: &str, got: Result<(), i32>, want: i32) -> bool {
     ok
 }
 
-fn refusals(dev: &Dev, sc: &Scene) -> Result<bool, String> {
+fn refusals(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
     let mut ok = true;
     let submit = |s: uapi::SubmitCl| dev.submit(&s).map(|_| ());
 
@@ -294,9 +296,38 @@ fn refusals(dev: &Dev, sc: &Scene) -> Result<bool, String> {
             ok = false;
         }
     }
+    // A mapping made writable afterwards (Linux 0c9e63676395): the kernel
+    // may allow it, but the client only ever maps a copy, so the code V3D
+    // runs stays as checked and the next triangle still draws.
+    match dev.map(sc.handles[0], 8, false) {
+        Ok(m) => match unsafe { syscall::mprotect(m.addr, m.len, syscall::MapFlags::PROT_READ | syscall::MapFlags::PROT_WRITE) } {
+            Err(err) => say(&format!("PASS: mprotect of a shader BO mapping to writable refused: {}", errno_name(err.errno))),
+            Ok(_) => {
+                m.bytes().fill(0xff);
+                say("NOTE: the kernel let mprotect make a shader BO mapping writable; its bytes were overwritten");
+                ok &= draw(dev, sc, check_only, "triangle after writing through the mprotect'ed mapping");
+            }
+        },
+        Err(why) => {
+            say(&format!("FAIL: a shader BO for reading: {why}"));
+            ok = false;
+        }
+    }
     let mut s = job(sc);
     s.color_write.hindex = 0;
     ok &= refused("a shader BO as the render target", submit(s), syscall::EINVAL);
+    // A plain BO where the record wants a shader (Linux 15da41dff1f6), and
+    // a BO index one past the handle list (Linux 1fbbd14add40).
+    let plain = dev.create_bo(PAGE).map_err(|e| format!("CREATE_BO: {}", errno_name(e)))?;
+    let mut s = job(sc);
+    s.bo_handles[0] = plain;
+    ok &= refused("a plain BO as the fragment shader", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    let (mut rec, mut unif) = (Vec::new(), Vec::new());
+    uapi::gl_rec_to_streams(&cl::gl_triangle_rec(0, 3, sc.handles.len() as u32, 2, TRIANGLE), &mut rec, &mut unif);
+    (s.shader_rec, s.uniforms) = (rec, unif);
+    ok &= refused("a coordinate shader index equal to the handle count", submit(s), syscall::EINVAL);
+    let _ = dev.close_bo(plain);
     let mut vpm_dma = qpu::pass_through(3);
     vpm_dma[0] = 0xe002_0ca7_0000_0000; // ldi to VPM_ADDR (DMA): never
     ok &= refused("a shader that writes VPM_ADDR", dev.create_shader_bo(&qpu::bytes(&vpm_dma)).map(|_| ()), syscall::EINVAL);
@@ -371,7 +402,7 @@ fn main() {
         for n in 1..=loops {
             ok &= draw(&dev, &sc, check_only, &format!("triangle {n} of {loops}"));
         }
-        ok &= refusals(&dev, &sc)?;
+        ok &= refusals(&dev, &sc, check_only)?;
         ok &= draw(&dev, &sc, check_only, "triangle after the refused calls");
         Ok(ok)
     };

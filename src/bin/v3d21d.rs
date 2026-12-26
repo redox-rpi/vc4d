@@ -18,7 +18,10 @@
 //   into a BO of its own, checks it (qpu.rs) as a fragment and as a
 //   vertex/coordinate shader, and refuses it if neither check passes. A
 //   shader BO can be mapped only for reading, and it can never be a render
-//   target.
+//   target. A client maps a copy of it, never the memory V3D runs: should
+//   the kernel let the client make the mapping writable (mprotect), the
+//   checked code stays as it is (Linux 0c9e63676395 keeps the mapping from
+//   becoming writable).
 // - SUBMIT_CL takes the bin control list, the shader record stream and
 //   the uniform stream as Linux does, never addresses: every BO is an
 //   index into the job's handle list, and each handle must be a BO of the
@@ -234,6 +237,8 @@ struct Bo {
     fragment: Option<ShaderInfo>,
     /// Where a shader BO's code starts (GFXH-16); 0 for other BOs.
     code: usize,
+    /// A shader BO's copy for the client's mappings; V3D runs `mem`.
+    view: Option<Dma<[u8]>>,
     vertex: Option<ShaderInfo>,
 }
 
@@ -678,7 +683,7 @@ impl V3d21 {
                     return Err(refuse(id, "CREATE_BO", format!("size {size}, flags {flags:#x}"), EINVAL));
                 }
                 let mem = alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?;
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None, code: 0 })?;
+                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None, code: 0, view: None })?;
                 p[8..12].copy_from_slice(&handle.to_le_bytes());
                 Ok(0)
             }
@@ -711,8 +716,10 @@ impl V3d21 {
                 client.shaders = client.shaders.wrapping_add(1);
                 let mut mem = alloc(at + size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
                 mem[at..at + size].copy_from_slice(code);
+                let mut view = alloc(at + size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
+                view[at..at + size].copy_from_slice(code);
                 let info = fragment.as_ref().or(vertex.as_ref()).map(|i| (i.instructions, i.uniforms)).unwrap_or_default();
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied(), code: at })?;
+                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied(), code: at, view: Some(view) })?;
                 debug(&format!(
                     "client {id}: shader BO {handle}: {} instructions, {} uniform(s), fragment shader {}, vertex shader {}",
                     info.0,
@@ -1015,10 +1022,11 @@ impl SchemeSync for V3d21 {
             return Err(refuse(id, "fmap", format!("shader BO {handle} for writing"), EACCES));
         }
         let at = (offset & ((1 << MAP_ID_SHIFT) - 1)) as usize;
-        if at % PAGE != 0 || size == 0 || at.checked_add(size).is_none_or(|end| end > bo.mem.len()) {
-            return Err(refuse(id, "fmap", format!("bytes {at}+{size} of BO {handle} ({} bytes)", bo.mem.len()), EINVAL));
+        let mem = bo.view.as_ref().unwrap_or(&bo.mem);
+        if at % PAGE != 0 || size == 0 || at.checked_add(size).is_none_or(|end| end > mem.len()) {
+            return Err(refuse(id, "fmap", format!("bytes {at}+{size} of BO {handle} ({} bytes)", mem.len()), EINVAL));
         }
-        Ok(bo.mem.as_ptr() as usize + at)
+        Ok(mem.as_ptr() as usize + at)
     }
 
     fn munmap(&mut self, _id: usize, _offset: u64, _size: usize, _flags: MunmapFlags, _ctx: &CallerCtx) -> Result<()> {
