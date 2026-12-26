@@ -15,6 +15,7 @@ license = "GPL-2.0-only"
 [dependencies]
 orbclient = { version = "0.4.6", default-features = false, features = ["std", "unifont"] }
 vc4-hvs = { path = "hvs" }
+vc4-v3d = { path = "v3d" }
 vc4-edid = { path = "edid" }
 vc4-mode = { path = "mode" }
 vc4-ddcci = { path = "ddcci" }

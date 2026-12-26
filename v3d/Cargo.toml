@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "vc4-v3d"
+description = "v3dd's wire structs and V3D address allocator: the logic of v3dd, without Redox dependencies"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+# No dependencies on purpose: this crate builds and tests on any host with
+# stable Rust (cargo test in this directory), see vc4d#9.
+[dependencies]

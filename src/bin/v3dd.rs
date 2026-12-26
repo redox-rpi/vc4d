@@ -140,9 +140,8 @@ mod client;
 #[path = "v3d/csd.rs"]
 #[allow(dead_code)]
 mod csd;
-#[path = "v3d/uapi.rs"]
-#[allow(dead_code)]
-mod uapi;
+use vc4_v3d::uapi;
+use vc4_v3d::va::VaSpace;
 
 // Addresses as in v3dprobe (the Pi 400's devicetree).
 const HUB_PHYS: usize = 0xfec0_0000;
@@ -328,29 +327,6 @@ fn power_up(pm: &Regs, asb: &Regs) {
                 fail(&format!("ASB {name} bridge: no ack within 10 ms: bridges closed, reset asserted"));
             }
         }
-    }
-}
-
-/// Gives a V3D address range back: sorted, merged with its neighbours, and
-/// handed back to the top (`next_va`) when it ends there, so freed ranges
-/// do not pile up (Test 600: 3 -> 23 ranges).
-fn release_va(free: &mut Vec<(u32, usize)>, next_va: &mut u32, va: u32, pages: usize) {
-    let end = |(va, pages): (u32, usize)| va + (pages * PAGE) as u32;
-    let i = free.partition_point(|&(v, _)| v < va);
-    free.insert(i, (va, pages));
-    if i + 1 < free.len() && end(free[i]) == free[i + 1].0 {
-        free[i].1 += free[i + 1].1;
-        free.remove(i + 1);
-    }
-    if i > 0 && end(free[i - 1]) == free[i].0 {
-        free[i - 1].1 += free[i].1;
-        free.remove(i);
-    }
-    if let Some(&last) = free.last()
-        && end(last) == *next_va
-    {
-        *next_va = last.0;
-        free.pop();
     }
 }
 
@@ -588,9 +564,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// its own on its first BO, so a job reaches only its own client's BOs.
 struct Space {
     pt: Dma<[u32]>,
-    /// Free V3D address ranges (VA, pages), first fit.
-    free_va: Vec<(u32, usize)>,
-    next_va: u32,
+    /// The V3D addresses of this space (vc4-v3d's `va`, host tests).
+    va: VaSpace,
 }
 
 /// v3dd's own space: the MMU uses it when no client's is loaded. It holds
@@ -640,28 +615,13 @@ struct V3d {
 impl Space {
     fn new() -> std::result::Result<Space, String> {
         match Dma::<[u32]>::zeroed_slice(PT_ENTRIES) {
-            Ok(dma) => Ok(Space { pt: unsafe { dma.assume_init() }, free_va: Vec::new(), next_va: VA_START }),
+            Ok(dma) => Ok(Space { pt: unsafe { dma.assume_init() }, va: VaSpace::new(VA_START, VA_END) }),
             Err(err) => Err(format!("no 4 MiB of contiguous memory for a page table: {err:?}")),
         }
     }
 
     fn alloc_va(&mut self, pages: usize) -> Option<u32> {
-        if let Some(i) = self.free_va.iter().position(|&(_, n)| n >= pages) {
-            let (va, n) = self.free_va[i];
-            if n == pages {
-                self.free_va.remove(i);
-            } else {
-                self.free_va[i] = (va + (pages * PAGE) as u32, n - pages);
-            }
-            return Some(va);
-        }
-        let va = self.next_va;
-        let end = va.checked_add((pages * PAGE) as u32)?;
-        if end > VA_END {
-            return None;
-        }
-        self.next_va = end;
-        Some(va)
+        self.va.alloc(pages)
     }
 
     fn map(&mut self, va: u32, phys: usize, pages: usize) {
@@ -772,7 +732,7 @@ impl Mmu {
     fn free_bo(&mut self, bo: Bo) {
         if let Some(table) = self.spaces.get_mut(&bo.space) {
             table.unmap(bo.va, bo.pages);
-            release_va(&mut table.free_va, &mut table.next_va, bo.va, bo.pages);
+            table.va.release(bo.va, bo.pages);
         }
         self.flush_if_loaded(bo.space);
         lock(&self.stats).frees += 1;
