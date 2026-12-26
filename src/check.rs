@@ -135,6 +135,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         height: height as u32,
         alpha: false,
         scale: None,
+        yuv: None,
     };
     let at = |x: u32, y: u32| Plane {
         bus: (cursor.physical() + ram_bus_offset) as u32,
@@ -145,6 +146,7 @@ pub fn self_check(hvs: &Hvs, channel: Channel, ram_bus_offset: usize, fake: bool
         height: 64.min(channel.height - y),
         alpha: true,
         scale: None,
+        yuv: None,
     };
     let moves = [(16, 16), (channel.width / 2, channel.height / 2)];
 
@@ -182,10 +184,9 @@ const SHOT_POLL: Duration = Duration::from_secs(3);
 /// handover, while fbcond and Orbital draw: the list it points at, whether
 /// frames go on, and new errors. Then (and in between) it answers
 /// screenshot requests.
-pub fn watch(hvs: Hvs, channel: Channel, screen: (u32, u32), fake: bool, checking: bool, shown: shot::Shown) {
+pub fn watch(hvs: Hvs, channel: Channel, screen: shot::Screen, fake: bool, checking: bool, shown: shot::Shown) {
     let index = channel.index;
     // Screenshots in the clients' mode (/etc/vc4d-mode), as they drew it.
-    let (width, height) = (screen.0 as usize, screen.1 as usize);
     thread::spawn(move || {
         hvs.clear_errors(index);
         let start = Instant::now();
@@ -194,7 +195,7 @@ pub fn watch(hvs: Hvs, channel: Channel, screen: (u32, u32), fake: bool, checkin
             while start.elapsed() < Duration::from_secs(seconds) {
                 let wait = Duration::from_secs(seconds).saturating_sub(start.elapsed());
                 thread::sleep(wait.min(SHOT_POLL));
-                shot::serve(&shown, width, height);
+                shot::serve(&shown, &screen);
             }
             let now = hvs.frame_count(index);
             let errors = hvs.errors(index);
@@ -209,7 +210,7 @@ pub fn watch(hvs: Hvs, channel: Channel, screen: (u32, u32), fake: bool, checkin
         }
         loop {
             thread::sleep(SHOT_POLL);
-            shot::serve(&shown, width, height);
+            shot::serve(&shown, &screen);
         }
     });
 }

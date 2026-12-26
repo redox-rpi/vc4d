@@ -33,6 +33,27 @@ source file and in the plan issues:
 [#669](https://github.com/redox-rpi/redox-rpi/issues/669) (libdrm and relibc),
 [#671](https://github.com/redox-rpi/redox-rpi/issues/671) (Pi 4 and 400 display).
 
+## Video frames on overlay planes
+
+An overlay plane shows YUV 4:2:0 frames (`YUV420`, `YVU420`, `NV12`). The HVS
+converts them to RGB and scales them from the source to the destination
+rectangle of `SET_PLANE`. 720 lines and more use BT.709, others BT.601, both
+in limited range. RGB overlay planes are not scaled.
+
+`driver-graphics` keeps only the first plane's handle and pitch of
+`ADD_FB2`, so all planes of a frame must lie in one dumb buffer without gaps:
+
+| Format | Behind `pitch * height` bytes of Y | Colour pitch |
+|---|---|---|
+| `YUV420` | Cb, then Cr | `pitch / 2` |
+| `YVU420` | Cr, then Cb | `pitch / 2` |
+| `NV12` | pairs of Cb and Cr | `pitch` |
+
+Create the buffer with 32 bits per pixel, `pitch / 4` wide and
+`height * 3 / 2` high. It must be narrower than the screen: a buffer of the
+screen's size is in normal memory, which the HVS cannot read. Sizes are even
+and at most 1920. Anything else gets `EINVAL` and a line that says why.
+
 ## In redox-rpi
 
 redox-rpi builds a pinned commit of this repository; each image manifest

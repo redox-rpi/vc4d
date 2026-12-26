@@ -29,13 +29,13 @@ pub struct Same {
 }
 
 /// Bus address of pixel valve 2 (HDMI) on the BCM2835/6/7.
-const PV2_BUS_ADDR: usize = 0x7e80_7000;
-const PV_SIZE: usize = 0x1000;
+pub(crate) const PV2_BUS_ADDR: usize = 0x7e80_7000;
+pub(crate) const PV_SIZE: usize = 0x1000;
 /// The HDMI core and the clock manager (BCM2835 offsets).
-const HDMI_BUS_ADDR: usize = 0x7e90_2000;
-const HDMI_SIZE: usize = 0x1000;
-const CM_BUS_ADDR: usize = 0x7e10_1000;
-const CM_SIZE: usize = 0x1000;
+pub(crate) const HDMI_BUS_ADDR: usize = 0x7e90_2000;
+pub(crate) const HDMI_SIZE: usize = 0x1000;
+pub(crate) const CM_BUS_ADDR: usize = 0x7e10_1000;
+pub(crate) const CM_SIZE: usize = 0x1000;
 /// CM_HSMCTL, the HDMI state machine clock (Linux clk-bcm2835.c): BUSY
 /// while the clock runs, ENAB when it is switched on.
 const CM_HSMCTL: usize = 0x088;
@@ -46,7 +46,7 @@ fn phys(fdt: Option<&Fdt>, bus: usize) -> usize {
     fdt.map_or(bus, |fdt| crate::soc_phys(fdt, bus))
 }
 
-fn map(fdt: Option<&Fdt>, bus: usize, size: usize, prot: common::Prot, what: &str) -> Option<*mut u32> {
+pub(crate) fn map(fdt: Option<&Fdt>, bus: usize, size: usize, prot: common::Prot, what: &str) -> Option<*mut u32> {
     let phys = phys(fdt, bus);
     match unsafe { common::physmap(phys, size, prot, common::MemoryType::DeviceMemory) } {
         Ok(regs) => Some(regs as *mut u32),
