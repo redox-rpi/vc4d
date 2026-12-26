@@ -8,14 +8,15 @@
 //   ddc get <code>             a VCP feature: current and maximum value
 //   ddc set <code> <value>     sets a VCP feature; <value> may also be a
 //                              step (+10, -10) or, for the input, the n-th
-//                              input the monitor lists (#2)
+//                              input the monitor lists (#2 or pos:2)
 //   ddc caps                   the monitor's capability string
 //
 // <code> is a name (brightness, contrast, input, volume, power, version),
 // 0x-hex or decimal. Power takes on, standby, suspend, off, hard-off or a
 // number. Steps and list positions (vc4_ddcci::value) work the same on
 // any monitor, for hot keys (redox-rpi#936): `ddc set brightness +10`,
-// `ddc set input #2` (the order of the monitor app's keys 1 to 9). The
+// `ddc set input #2` (the order of the monitor app's keys 1 to 9). In ion
+// `#` starts a comment, so there it is `'#2'` or `pos:2`. The
 // monitor must have DDC/CI switched on in its menu.
 
 use std::process::ExitCode;
@@ -38,7 +39,8 @@ fn usage() -> ExitCode {
     eprintln!("usage: ddc detect | get <code> | set <code> <value> | caps");
     eprintln!("codes: brightness contrast input volume power version, or 0x-hex / decimal");
     eprintln!("power values: on standby suspend off hard-off");
-    eprintln!("values may be steps (+10, -10); input #N is the monitor's N-th input");
+    eprintln!("values may be steps (+10, -10); input #N or pos:N is the monitor's N-th input");
+    eprintln!("(in ion, # starts a comment: write '#2' or pos:2)");
     ExitCode::from(2)
 }
 
