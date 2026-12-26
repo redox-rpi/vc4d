@@ -283,3 +283,71 @@ pub fn bytes<T: Copy>(value: &T, handles: &[u32]) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    /// The wire forms: Linux's structs (v3d_drm.h, drm.h, v6.12) without
+    /// their pointer fields, as relibc's define_ioctl_data! writes them.
+    #[test]
+    fn wire_sizes() {
+        assert_eq!(size_of::<SubmitCl>(), 64);
+        assert_eq!(size_of::<WaitBo>(), 16);
+        assert_eq!(size_of::<CreateBo>(), 16);
+        assert_eq!(size_of::<MmapBo>(), 16);
+        assert_eq!(size_of::<GetParam>(), 16);
+        assert_eq!(size_of::<GetBoOffset>(), 8);
+        assert_eq!(size_of::<SubmitCsd>(), 80);
+        assert_eq!(size_of::<Version>(), 40);
+        assert_eq!(size_of::<Unique>(), 8);
+        assert_eq!(size_of::<SetVersion>(), 16);
+        assert_eq!(size_of::<GetCap>(), 16);
+        assert_eq!(size_of::<SyncobjCreate>(), 8);
+        assert_eq!(size_of::<SyncobjDestroy>(), 8);
+        assert_eq!(size_of::<SyncobjWait>(), 32);
+        assert_eq!(size_of::<SyncobjArray>(), 8);
+        assert_eq!(size_of::<GemClose>(), 8);
+    }
+
+    #[test]
+    fn first_signaled_offset() {
+        assert_eq!(offset_of!(SyncobjWait, first_signaled), SYNCOBJ_WAIT_FIRST_SIGNALED);
+    }
+
+    #[test]
+    fn read_write_round_trip() {
+        let arg = CreateBo { size: 0x1000, flags: 0, handle: 7, offset: 0x10_0000 };
+        let wire = bytes(&arg, &[1, 2, 3]);
+        assert_eq!(wire.len(), 16 + 12);
+        let (back, rest): (CreateBo, _) = read(&wire).unwrap();
+        assert_eq!((back.size, back.handle, back.offset), (0x1000, 7, 0x10_0000));
+        assert_eq!(handles(rest, 3), Some(vec![1, 2, 3]));
+        assert_eq!(handles(rest, 2), None);
+        assert!(read::<CreateBo>(&wire[..15]).is_none());
+
+        let mut out = vec![0u8; 16];
+        write(&mut out, &arg);
+        assert_eq!(out, wire[..16]);
+        let mut short = vec![0u8; 4];
+        write(&mut short, &arg);
+        assert_eq!(short, [0; 4]);
+    }
+
+    #[test]
+    fn strings_into_the_lengths_asked_for() {
+        let mut rest = [0xffu8; 3 + 8 + 2];
+        assert_eq!(put_strings(&mut rest, &[3, 8, 2], &["v3d", "20180419", "Broadcom"]), Some(()));
+        assert_eq!(&rest, b"v3d20180419Br");
+        // A shorter text leaves the rest of its room as it was.
+        let mut rest = [0xffu8; 5];
+        assert_eq!(put_strings(&mut rest, &[5], &["v3d"]), Some(()));
+        assert_eq!(rest, [b'v', b'3', b'd', 0xff, 0xff]);
+        // Lengths that do not add up to the payload are refused.
+        let mut rest = [0u8; 4];
+        assert_eq!(put_strings(&mut rest, &[3], &["v3d"]), None);
+        assert_eq!(put_strings(&mut rest, &[8], &["v3d"]), None);
+        assert_eq!(put_strings(&mut rest, &[u64::MAX], &["v3d"]), None);
+    }
+}
