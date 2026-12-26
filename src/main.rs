@@ -398,7 +398,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         (modes_scheme(edid.as_ref(), &listing, channel), listing)
     };
     // redox-rpi#824 step 4: another monitor while vc4d runs (BCM2837).
-    let mut watch = if ddc_on && modes.is_some() && fake.is_none() && !vc5 {
+    // With VC4D_FAKE too, on QEMU's i2c-ddc: the poll without a picture.
+    let mut watch = if ddc_on && modes.is_some() && !vc5 {
         hotplug::Watch::start(fdt.as_ref())
     } else {
         None
