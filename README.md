@@ -16,7 +16,8 @@ Display and 3D drivers for the Broadcom VideoCore GPUs of the Raspberry Pi on
 `ddc detect`, `ddc get brightness`, `ddc set brightness 30`,
 `ddc set power standby` and `ddc caps` talk to the monitor;
 `ddc set brightness +10` steps from the current value and
-`ddc set input #2` picks the monitor's second input, so a hot key does the
+`ddc set input #2` picks the monitor's second input (in ion, where `#`
+starts a comment, `'#2'` or `ddc set input pos:2`), so a hot key does the
 same on any monitor. The
 `monitor` app does the same with buttons and sliders. Its Rename button
 names the inputs ("Mac", "Pi 400"); the names are kept per user in
@@ -69,17 +70,19 @@ redox-rpi cookbook.
 
 The parts without Redox dependencies are crates that build and test on any
 host with stable Rust: `hvs/` (HVS registers, display lists, scaler),
-`edid/` (EDID parser), `mode/` (pixel valve and HDMI timing) and `ddcci/`
-(DDC/CI messages for `ddc`).
+`edid/` (EDID parser), `mode/` (pixel valve and HDMI timing), `ddcci/`
+(DDC/CI messages for `ddc`) and `v3d/` (v3dd's binary interface and its
+V3D address allocator).
 
 ```
 cd hvs && cargo test
 cd edid && cargo test
 cd mode && cargo test
 cd ddcci && cargo test
+cd v3d && cargo test
 ```
 
-CI runs the `hvs` and `edid` tests and clippy on every push
+CI runs the tests of all five crates and clippy (report only) on every push
 (`.github/workflows/host-tests.yml`).
 
 ## License
