@@ -252,7 +252,11 @@ const BO_MAX: usize = 64 << 20;
 const BO_CONTIGUOUS_MAX: usize = 16 << 20;
 /// Binner overflow chunks, as Linux (V3D_OVERFLOW_SIZE is 512 KiB there).
 const OVERFLOW_SIZE: usize = 512 * 1024;
-const OVERFLOW_CHUNKS_MAX: usize = 16;
+/// At most 64 MiB of overflow memory. Linux adds chunks until the
+/// allocation fails; 8 MiB (16 chunks) was too little for a job that bins
+/// many frames at once (glmark2 --frame-end none, redox-rpi Test 1351).
+/// The chunks lie above VA_END, where every space has room for them.
+const OVERFLOW_CHUNKS_MAX: usize = 128;
 
 const V3D_POWER: &str = "/scheme/rpi-firmware/v3d_power";
 
