@@ -44,6 +44,8 @@ pub enum Job {
     Try(Mode),
     /// Back to the mode before the trial.
     Return(Mode),
+    /// The mode a new monitor prefers (hotplug.rs): no trial.
+    Monitor(Mode),
 }
 
 pub struct DisplayMode {
@@ -110,6 +112,23 @@ impl DisplayMode {
         Ok(())
     }
 
+    /// The mode on the screen.
+    pub fn current(&self) -> Mode {
+        self.current
+    }
+
+    /// Another monitor (hotplug.rs): its modes, and the mode to set for
+    /// it, if any. It ends a trial: the new monitor's mode is wanted.
+    pub fn monitor(&mut self, modes: Vec<(Mode, bool)>, wanted: Option<Mode>) {
+        self.modes = modes;
+        if self.trial.take().is_some() {
+            println!("vc4d: displaymode: {} kept: another monitor", self.current);
+        }
+        if let Some(mode) = wanted.filter(|&m| m != self.current) {
+            self.job = Some(Job::Monitor(mode));
+        }
+    }
+
     /// The next job, if there is one. Also ends a trial whose time is over.
     pub fn take(&mut self) -> Option<Job> {
         if self.job.is_none() && self.trial.as_ref().is_some_and(|t| Instant::now() >= t.until) {
@@ -128,7 +147,7 @@ impl DisplayMode {
                 self.trial = Some(Trial { before: self.current, until });
                 self.current = mode;
             }
-            (Some(Job::Return(mode)), Ok(())) => self.current = mode,
+            (Some(Job::Return(mode) | Job::Monitor(mode)), Ok(())) => self.current = mode,
             _ => {}
         }
         self.last = result;

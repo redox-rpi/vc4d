@@ -62,6 +62,7 @@ mod mode;
 mod mode720;
 mod mode720_bcm2837;
 mod displaymode;
+mod hotplug;
 use vc4_hvs as hvs;
 mod shot;
 mod trace;
@@ -136,6 +137,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         vc4_ddcbus::open_bus(fdt.as_ref(), vc5)
     };
     let edid = bus.as_ref().and_then(vc4_ddcbus::log_edid);
+    let ddc_on = bus.is_some();
     // After the EDID read the bus belongs to /scheme/ddc (DDC/CI).
     if let Some(bus) = bus {
         if env::var("VC4D_DDCCI").is_ok_and(|v| v == "off") {
@@ -350,6 +352,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Vblank,
             Mode,
             ModeTime,
+            Hotplug,
         }
     }
     let event_queue: EventQueue<Source> =
@@ -388,11 +391,30 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
     // redox-rpi#824 step 3: /scheme/displaymode. Changes only on the BCM2837
     // so far, and not while the HVS scales (/etc/vc4d-mode).
-    let mut modes = {
+    let (mut modes, listing) = {
         let scaled = screen != (channel.width, channel.height);
         let firmware = same_bcm2837.as_ref().filter(|s| s.hdmi.is_some() && !scaled).map(|s| s.timing);
-        modes_scheme(edid.as_ref(), firmware, channel, fake.is_some())
+        let listing = Listing::new(firmware, channel, fake.is_some());
+        (modes_scheme(edid.as_ref(), &listing, channel), listing)
     };
+    // redox-rpi#824 step 4: another monitor while vc4d runs (BCM2837).
+    let mut watch = if ddc_on && modes.is_some() && fake.is_none() && !vc5 {
+        hotplug::Watch::start(fdt.as_ref())
+    } else {
+        None
+    };
+    let mut hotplug_time = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(syscall::O_NONBLOCK as i32)
+        .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+        .expect("vc4d: failed to open /scheme/time");
+    if watch.is_some() {
+        event_queue
+            .subscribe(hotplug_time.as_raw_fd() as usize, Source::Hotplug, event::EventFlags::READ)
+            .unwrap();
+        arm(&mut hotplug_time, hotplug::POLL);
+    }
     let mut mode_time = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -432,24 +454,24 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     .expect("vc4d: failed to handle displaymode requests")
                     .is_continue()
                 {}
-                if let Some(displaymode::Job::Try(wanted) | displaymode::Job::Return(wanted)) = mode.take() {
-                    let result = change_mode(
-                        &mut scheme,
-                        &mut switch,
-                        fdt.as_ref(),
-                        &mode_hvs,
-                        channel.index,
-                        same_bcm2837.as_ref(),
-                        wanted,
-                    );
-                    if let Err(why) = &result {
-                        println!("vc4d: displaymode: {wanted} not set: {why}");
-                    }
-                    mode.done(result);
-                }
+                run_mode_job(&mut scheme, &mut switch, fdt.as_ref(), &mode_hvs, channel.index, same_bcm2837.as_ref(), mode);
                 if let Some(left) = mode.deadline() {
                     arm(&mut mode_time, left + Duration::from_millis(5));
                 }
+            }
+            Source::Hotplug => {
+                arm(&mut hotplug_time, hotplug::POLL);
+                let (Some(watch), Some((_, mode))) = (&mut watch, &mut modes) else { continue };
+                let Some(hotplug::Event::New(edid)) = watch.poll() else { continue };
+                let list = listing.modes(&vc4_mode::menu::monitor_modes(&edid), mode.current());
+                let wanted = vc4_mode::menu::hotplug_mode(&edid, |m| list.contains(&(*m, true)));
+                match wanted {
+                    Some(m) if m == mode.current() => println!("vc4d: hotplug: {m} for the new monitor, already on"),
+                    Some(m) => println!("vc4d: hotplug: {m} for the new monitor"),
+                    None => println!("vc4d: hotplug: no mode of the new monitor can be set, the mode stays"),
+                }
+                mode.monitor(list, wanted);
+                run_mode_job(&mut scheme, &mut switch, fdt.as_ref(), &mode_hvs, channel.index, same_bcm2837.as_ref(), mode);
             }
             Source::Vblank => {
                 if let Some(v) = vblank.as_mut() {
@@ -522,33 +544,51 @@ fn ram_bus_offset(fdt: &Fdt) -> usize {
 
 type ModeHandler = scheme_utils::Blocking<Box<redox_scheme::Socket>>;
 
-/// /scheme/displaymode with the monitor's modes. `firmware` is the mode
-/// vc4d can leave and come back to; None: it only lists.
+/// What /scheme/displaymode's list is made from, also for another
+/// monitor (hotplug.rs).
+struct Listing {
+    /// The firmware's mode.
+    own: vc4_edid::Mode,
+    /// vc4d can leave the firmware's mode and come back.
+    switch: bool,
+    fake: bool,
+}
+
+impl Listing {
+    /// `firmware` is the mode vc4d can leave and come back to; None: it
+    /// only lists.
+    fn new(firmware: Option<vc4_edid::Timing>, channel: hvs::Channel, fake: bool) -> Listing {
+        let own = match firmware {
+            Some(t) => named(t.hactive, t.vactive, (t.refresh_mhz() + 500) / 1000),
+            None => named(channel.width, channel.height, 60),
+        };
+        Listing { own, switch: firmware.is_some() || fake, fake }
+    }
+
+    /// The monitor's modes, the firmware's and the current one, each with
+    /// whether vc4d can set it (vc4_mode::menu::mode_list).
+    fn modes(&self, monitor: &[vc4_edid::Mode], current: vc4_edid::Mode) -> Vec<(vc4_edid::Mode, bool)> {
+        let always: Vec<_> = [self.own, current].into_iter().chain(self.fake.then_some(P720)).collect();
+        vc4_mode::menu::mode_list(monitor, self.own, &always, self.switch)
+    }
+}
+
+const fn named(width: u32, height: u32, hz: u32) -> vc4_edid::Mode {
+    vc4_edid::Mode { width, height, hz, interlaced: false }
+}
+
+const P720: vc4_edid::Mode = named(1280, 720, 60);
+
+/// /scheme/displaymode with the monitor's modes.
 fn modes_scheme(
     edid: Option<&vc4_edid::Edid>,
-    firmware: Option<vc4_edid::Timing>,
+    listing: &Listing,
     channel: hvs::Channel,
-    fake: bool,
 ) -> Option<(ModeHandler, displaymode::DisplayMode)> {
     use redox_scheme::scheme::SchemeSync;
-    let named = |width, height, hz| vc4_edid::Mode { width, height, hz, interlaced: false };
-    let p720 = named(1280, 720, 60);
-    let own = match firmware {
-        Some(t) => named(t.hactive, t.vactive, (t.refresh_mhz() + 500) / 1000),
-        None => named(channel.width, channel.height, 60),
-    };
-    let current = if (channel.width, channel.height) == (1280, 720) { p720 } else { own };
-    let mut listed = edid.map(vc4_mode::menu::monitor_modes).unwrap_or_default();
-    // Only modes the monitor names, and none larger than the firmware's:
-    // the clients' buffers have its size.
-    let fits = |m: &vc4_edid::Mode| m.width <= own.width && m.height <= own.height;
-    let can = |m| (firmware.is_some() || fake) && (m == own || fits(&m) && vc4_mode::cea_mode(&m).is_some());
-    for m in [own, current].into_iter().chain(fake.then_some(p720)) {
-        if !listed.contains(&m) {
-            listed.insert(0, m);
-        }
-    }
-    let modes: Vec<_> = listed.into_iter().map(|m| (m, can(m))).collect();
+    let current = if (channel.width, channel.height) == (1280, 720) { P720 } else { listing.own };
+    let monitor = edid.map(vc4_mode::menu::monitor_modes).unwrap_or_default();
+    let modes = listing.modes(&monitor, current);
     let mut scheme = displaymode::DisplayMode::new(modes, current);
     let register = || -> syscall::Result<ModeHandler> {
         let socket = redox_scheme::Socket::nonblock()?;
@@ -562,6 +602,26 @@ fn modes_scheme(
             println!("vc4d: displaymode: no scheme: {err}");
             None
         }
+    }
+}
+
+/// Carries out the job /scheme/displaymode or hotplug.rs left, if any.
+fn run_mode_job(
+    scheme: &mut GraphicsScheme<Vc4Adapter>,
+    switch: &mut Option<mode720_bcm2837::Switch>,
+    fdt: Option<&Fdt>,
+    hvs: &Hvs,
+    ch: usize,
+    same: Option<&mode::Same>,
+    mode: &mut displaymode::DisplayMode,
+) {
+    use displaymode::Job;
+    if let Some(Job::Try(wanted) | Job::Return(wanted) | Job::Monitor(wanted)) = mode.take() {
+        let result = change_mode(scheme, switch, fdt, hvs, ch, same, wanted);
+        if let Err(why) = &result {
+            println!("vc4d: displaymode: {wanted} not set: {why}");
+        }
+        mode.done(result);
     }
 }
 
