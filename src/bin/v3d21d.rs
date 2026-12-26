@@ -501,6 +501,10 @@ impl Gpu {
         self.v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
         let bin = self.wait(job, "bin", V3D_BFC, bfc, V3D_CT0CA)?;
         let after_bin = errstat(self.v3d.read(V3D_ERRSTAT));
+        // vc4_flush_texture_caches() before the render job, as Linux's
+        // vc4_submit_next_render_job(): L2 and the texture caches.
+        self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
+        self.v3d.write(V3D_SLCACTL, 0x0f0f_0000);
         self.v3d.write(V3D_CT1CA, rcl.0);
         self.v3d.write(V3D_CT1EA, rcl.0 + rcl.1);
         let render = self.wait(job, "render", V3D_RFC, rfc, V3D_CT1CA)?;
@@ -668,9 +672,10 @@ impl V3d21 {
                 self.client(id)?;
                 let value = match u32_at(p, 0) {
                     n @ (uapi::PARAM_V3D_IDENT0 | uapi::PARAM_V3D_IDENT1 | uapi::PARAM_V3D_IDENT2) => self.idents[n as usize],
-                    // No branches, ETC1, threaded fragment shaders, fixed
-                    // render order, madvise or perfmon.
-                    uapi::PARAM_SUPPORTS_BRANCHES..=uapi::PARAM_SUPPORTS_PERFMON => 0,
+                    // Branches (qpu.rs, as Linux 4.10); no ETC1, threaded
+                    // fragment shaders, fixed render order, madvise or perfmon.
+                    uapi::PARAM_SUPPORTS_BRANCHES => 1,
+                    uapi::PARAM_SUPPORTS_ETC1..=uapi::PARAM_SUPPORTS_PERFMON => 0,
                     n => return Err(refuse(id, "GET_PARAM", format!("parameter {n}"), EINVAL)),
                 };
                 p[8..16].copy_from_slice(&u64::from(value).to_le_bytes());
