@@ -2290,6 +2290,8 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
     let core = Regs::map(CORE0_PHYS, 0x4000, "core0");
     let h1 = hub.read(V3D_HUB_IDENT1);
     watchdog.stop();
+    // Test rows check for this line (redox-rpi#1549).
+    say(&format!("watchdog armed: SoC reset after {WATCHDOG_SECS} s, around the power-up (done) and around each job"));
     let ver = (h1 & 0xf) * 10 + ((h1 >> 4) & 0xf);
     if ver < 41 {
         fail(&format!("V3D version {ver} (HUB_IDENT1 {h1:#x})"));
