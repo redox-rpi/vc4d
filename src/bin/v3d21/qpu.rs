@@ -534,17 +534,20 @@ pub const FLAT_COLOUR: [u64; 4] = [
 /// Load immediate: `imm` to `waddr` (register file B when `file_b`).
 /// A relative branch, always taken, to `offset` bytes after its delay
 /// slots; writes nothing.
+#[allow(dead_code)] // v3d21client and the tests
 pub const fn branch(offset: i32) -> u64 {
     (SIG_BRANCH << 60) | (15 << 52) | BRANCH_REL | (W_NOP << 38) | (W_NOP << 32) | offset as u32 as u64
 }
 /// The uniforms address reset after a branch: `add unif_addr, ra<reg>, unif`,
 /// ra<reg> holding the byte offset of the uniform after the one it reads.
+#[allow(dead_code)] // v3d21client and the tests
 pub const fn unif_reset(reg: u64) -> u64 {
     (SIG_NONE << 60) | (1 << 49) | (W_UNIFORMS_ADDRESS << 38) | (W_NOP << 32) | (A_ADD << 24) | (reg << 18) | (R_UNIF << 12) | (MUX_A << 9) | (MUX_B << 6)
 }
 /// FLAT_COLOUR behind a branch: the block after it resets the uniforms
 /// address (uniform 0, the stream address at submit time) and then reads
 /// the colour (uniform 1), `gap` instructions after the reset.
+#[allow(dead_code)] // v3d21client and the tests
 pub fn branchy_colour(gap: usize) -> Vec<u64> {
     let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), unif_reset(0)];
     code.extend(std::iter::repeat_n(nop(SIG_NONE), gap.saturating_sub(1)));

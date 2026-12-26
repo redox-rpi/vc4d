@@ -269,10 +269,10 @@ fn draw_job(dev: &Dev, sc: &Scene, s: &uapi::SubmitCl, check_only: bool, what: &
             CLEAR => clear += 1,
             c => {
                 other += 1;
-                match odd.iter_mut().find(|o| o.0 == c) {
-                    Some(o) => o.1 += 1,
-                    None if odd.len() < 6 => odd.push((c, 1, i as u32 % w, i as u32 / w)),
-                    None => {}
+                if let Some(k) = odd.iter().position(|o| o.0 == c) {
+                    odd[k].1 += 1;
+                } else if odd.len() < 6 {
+                    odd.push((c, 1, i as u32 % w, i as u32 / w));
                 }
             }
         }
