@@ -238,6 +238,7 @@ fn branchy_lead(lead: char) -> Vec<u64> {
             nop(SIG_NONE),
             nop(SIG_NONE),
             ldi(0, false, 4),
+            nop(SIG_NONE),
             unif_reset(0),
             nop(SIG_NONE),
             nop(SIG_NONE),
@@ -266,7 +267,7 @@ fn draw_lead(dev: &Dev, sc: &Scene, check_only: bool, lead: char) -> Result<bool
 fn draw_branchy(dev: &Dev, sc: &Scene, check_only: bool, gap: usize, with_branch: bool) -> Result<bool, String> {
     // Without the branch (and its delay slots): the reset alone.
     let code = qpu::branchy_colour(gap);
-    let code = if with_branch { &code[..] } else { &code[4..] };
+    let code = if with_branch { &code[..] } else { &code[4..] }; // from the ldi on
     let fs = dev.create_shader_bo(&qpu::bytes(code)).map_err(e("branching fragment shader"))?;
     let mut s = job(sc);
     s.bo_handles[0] = fs;

@@ -549,7 +549,11 @@ pub const fn unif_reset(reg: u64) -> u64 {
 /// the colour (uniform 1), `gap` instructions after the reset.
 #[allow(dead_code)] // v3d21client and the tests
 pub fn branchy_colour(gap: usize) -> Vec<u64> {
-    let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), unif_reset(0)];
+    // The nop: a register file entry written by one instruction reads as
+    // its old value in the next (Mesa's reads_too_soon_after_write()). A
+    // QPU keeps its registers between jobs, so without it only each QPU's
+    // first batch after power-up read a stale ra0 (Tests 1315 to 1317).
+    let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), nop(SIG_NONE), unif_reset(0)];
     code.extend(std::iter::repeat_n(nop(SIG_NONE), gap.saturating_sub(1)));
     code.push(nop(SIG_WAIT_FOR_SCOREBOARD));
     code.extend([alu(SIG_PROG_END, W_TLB_COLOR_ALL, R_UNIF, MUX_A), nop(SIG_NONE), nop(SIG_SCOREBOARD_UNLOCK)]);
