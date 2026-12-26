@@ -815,17 +815,12 @@ impl V3d21 {
         if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return Err(bad(format!("surface {width}x{height}: 1 to 2048 each")));
         }
+        // Any tile range within the surface, as Linux's vc4_get_rcl(): Mesa
+        // renders only the tiles a draw touches.
         let (tx, ty) = cl::tiles(width, height);
-        if (s.min_x_tile, s.min_y_tile) != (0, 0) || (u32::from(s.max_x_tile) + 1, u32::from(s.max_y_tile) + 1) != (tx, ty) {
-            return Err(bad(format!(
-                "tiles {},{} to {},{}: the whole surface, 0,0 to {},{}",
-                s.min_x_tile,
-                s.min_y_tile,
-                s.max_x_tile,
-                s.max_y_tile,
-                tx - 1,
-                ty - 1
-            )));
+        let [x0, y0, x1, y1] = [s.min_x_tile, s.min_y_tile, s.max_x_tile, s.max_y_tile].map(u32::from);
+        if x0 > x1 || y0 > y1 || x1 >= tx || y1 >= ty {
+            return Err(bad(format!("tiles {x0},{y0} to {x1},{y1}: within the surface, 0,0 to {},{}", tx - 1, ty - 1)));
         }
         for (surface, name) in [(&s.msaa_color_write, "MSAA colour"), (&s.msaa_zs_write, "MSAA Z/S")] {
             if surface.hindex != uapi::NO_SURFACE {
@@ -836,8 +831,15 @@ impl V3d21 {
         if cw.flags != 0 {
             return Err(bad(format!("colour write flags {:#x}: none supported", cw.flags)));
         }
-        // RGBA8888 or BGR565; linear, T (Mesa's render targets) or LT.
+        // RGBA8888 or BGR565; linear, T (Mesa's render targets) or LT. The
+        // bits are checked even without a colour surface, as Linux does.
         let fb_bytes = cl::render_surface(cw.bits, width, height).map_err(|why| bad(format!("colour write: {why}")))?;
+        // A depth-only target (a shadow map) has no colour surface; some
+        // surface must be written (vc4_get_rcl()).
+        let colour = cw.hindex != uapi::NO_SURFACE;
+        if !colour && s.zs_write.hindex == uapi::NO_SURFACE {
+            return Err(bad("no colour and no Z/S write: one is needed".into()));
+        }
         let states = cl::gl_shader_states(&s.bin_cl);
         if states.len() != s.shader_rec_count as usize {
             return Err(bad(format!("{} shader records, the bin list has {} GL_SHADER_STATE packets", s.shader_rec_count, states.len())));
@@ -852,14 +854,19 @@ impl V3d21 {
         for (i, h) in s.bo_handles.iter().enumerate() {
             own.push(client.bos.get(h).ok_or_else(|| refuse(id, what, format!("BO index {i}: handle {h} is no BO of this file"), ENOENT))?);
         }
-        let fb = own.get(cw.hindex as usize).ok_or_else(|| bad(format!("colour write: BO index {} of {}", cw.hindex, own.len())))?;
-        if fb.is_shader() {
-            return Err(bad(format!("colour write: BO index {} is a shader BO", cw.hindex)));
-        }
-        let fb_end = u64::from(cw.offset) + fb_bytes;
-        if cw.offset % 16 != 0 || fb_end > u64::from(fb.size) {
-            return Err(bad(format!("colour write: {width}x{height} from offset {} ends at {fb_end}, BO {} has {} bytes", cw.offset, cw.hindex, fb.size)));
-        }
+        let color_write = if colour {
+            let fb = own.get(cw.hindex as usize).ok_or_else(|| bad(format!("colour write: BO index {} of {}", cw.hindex, own.len())))?;
+            if fb.is_shader() {
+                return Err(bad(format!("colour write: BO index {} is a shader BO", cw.hindex)));
+            }
+            let fb_end = u64::from(cw.offset) + fb_bytes;
+            if cw.offset % 16 != 0 || fb_end > u64::from(fb.size) {
+                return Err(bad(format!("colour write: {width}x{height} from offset {} ends at {fb_end}, BO {} has {} bytes", cw.offset, cw.hindex, fb.size)));
+            }
+            Some(cl::RenderSurface { addr: fb.bus() + cw.offset, bits: cw.bits })
+        } else {
+            None
+        };
         // Colour and Z/S loads, the Z/S store: vc4_rcl_surface_setup().
         let mut loadstore = [None; 3];
         for (k, (surface, name)) in [(&s.color_read, "colour read"), (&s.zs_read, "Z/S read"), (&s.zs_write, "Z/S write")].into_iter().enumerate() {
@@ -927,7 +934,7 @@ impl V3d21 {
         let rcl = cl::rcl(&cl::RenderSetup {
             width,
             height,
-            color_write: Some(cl::RenderSurface { addr: fb.bus() + cw.offset, bits: cw.bits }),
+            color_write,
             color_read: loadstore[0],
             zs_read: loadstore[1],
             zs_write: loadstore[2],
@@ -935,6 +942,7 @@ impl V3d21 {
             tile_alloc: Some(layout.tile_alloc),
             decreasing_x: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_X == 0,
             decreasing_y: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_Y == 0,
+            tiles: Some([x0, y0, x1, y1]),
         });
         let (mut bcl_mem, mut rcl_mem) = (mem(v.bcl.len() as u32)?, mem(rcl.len() as u32)?);
         bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
