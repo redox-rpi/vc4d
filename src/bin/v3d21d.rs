@@ -668,9 +668,10 @@ impl V3d21 {
                 self.client(id)?;
                 let value = match u32_at(p, 0) {
                     n @ (uapi::PARAM_V3D_IDENT0 | uapi::PARAM_V3D_IDENT1 | uapi::PARAM_V3D_IDENT2) => self.idents[n as usize],
-                    // No branches, ETC1, threaded fragment shaders, fixed
-                    // render order, madvise or perfmon.
-                    uapi::PARAM_SUPPORTS_BRANCHES..=uapi::PARAM_SUPPORTS_PERFMON => 0,
+                    // Branches (qpu.rs, as Linux 4.10); no ETC1, threaded
+                    // fragment shaders, fixed render order, madvise or perfmon.
+                    uapi::PARAM_SUPPORTS_BRANCHES => 1,
+                    uapi::PARAM_SUPPORTS_ETC1..=uapi::PARAM_SUPPORTS_PERFMON => 0,
                     n => return Err(refuse(id, "GET_PARAM", format!("parameter {n}"), EINVAL)),
                 };
                 p[8..16].copy_from_slice(&u64::from(value).to_le_bytes());

@@ -325,7 +325,11 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
             return Err(at(format!("vertex offset {} past BO size {}", rec.vertex_offset, vertices.size)));
         }
         let unif_bus = layout.uniforms + 4 * uniforms.len() as u32;
+        let first = uniforms.len();
         uniforms.extend_from_slice(&rec.uniforms);
+        for &o in info.unif_addr() {
+            uniforms[first + o as usize] = unif_bus;
+        }
         recs.push(rec.flags);
         recs.push(rec.stride);
         recs.push(info.uniforms as u8);
@@ -368,6 +372,11 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
                 let t = bo(tex).map_err(at)?;
                 let p0 = texture_p0(t, p).map_err(|why| at(format!("{what}, texture sample {k} (BO index {tex}): {why}")))?;
                 uniforms[first + sample.params[0] as usize] = p0;
+            }
+            // Uniforms address resets after branches: the address of this
+            // shader's uniform stream (vc4_validate_gl_shader_rec()).
+            for &o in info.unif_addr() {
+                uniforms[first + o as usize] = unif_bus;
             }
             Ok((b.bus, unif_bus, info.threaded))
         };

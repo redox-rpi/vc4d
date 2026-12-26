@@ -219,11 +219,31 @@ fn job(sc: &Scene) -> uapi::SubmitCl {
 
 /// Runs the triangle; checks the picture unless `check_only`.
 fn draw(dev: &Dev, sc: &Scene, check_only: bool, what: &str) -> bool {
+    draw_job(dev, sc, &job(sc), check_only, what)
+}
+
+/// The triangle with a fragment shader that branches and then resets the
+/// uniforms address (qpu::BRANCHY_COLOUR): the colour only comes out right
+/// if v3d21d put the uniform stream's address into uniform 0.
+fn draw_branchy(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
+    let fs = dev.create_shader_bo(&qpu::bytes(&qpu::BRANCHY_COLOUR)).map_err(e("branching fragment shader"))?;
+    let mut s = job(sc);
+    s.bo_handles[0] = fs;
+    let mut rec = cl::gl_triangle_rec(0, 3, 4, 2, TRIANGLE);
+    rec.fs_uniforms = vec![0, TRIANGLE];
+    (s.shader_rec, s.uniforms) = (Vec::new(), Vec::new());
+    uapi::gl_rec_to_streams(&rec, &mut s.shader_rec, &mut s.uniforms);
+    let ok = draw_job(dev, sc, &s, check_only, "triangle with a branching fragment shader");
+    let _ = dev.close_bo(fs);
+    Ok(ok)
+}
+
+fn draw_job(dev: &Dev, sc: &Scene, s: &uapi::SubmitCl, check_only: bool, what: &str) -> bool {
     let fb = sc.fb.bytes();
     for p in fb.chunks_exact_mut(4) {
         p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
     }
-    let seqno = match dev.submit(&job(sc)) {
+    let seqno = match dev.submit(s) {
         Ok(seqno) => seqno,
         Err(errno) => {
             say(&format!("FAIL: {what}: SUBMIT_CL: {}", errno_name(errno)));
@@ -470,6 +490,10 @@ fn main() {
         }
         ok &= refusals(&dev, &sc, check_only)?;
         ok &= partial_and_depth_only(&dev, &sc, check_only)?;
+        let branches = dev.param(uapi::PARAM_SUPPORTS_BRANCHES).map_err(|e| format!("GET_PARAM: {}", errno_name(e)))?;
+        say(&format!("{}: shader branches supported: {branches}", if branches == 1 { "PASS" } else { "FAIL" }));
+        ok &= branches == 1;
+        ok &= draw_branchy(&dev, &sc, check_only)?;
         ok &= draw(&dev, &sc, check_only, "triangle after the refused calls");
         Ok(ok)
     };
