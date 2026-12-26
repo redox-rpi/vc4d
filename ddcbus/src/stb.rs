@@ -191,6 +191,15 @@ impl StbDdc {
         self.transfer(addr, tx, None, 0)
     }
 
+    /// Reads `buf.len()` bytes from register `offset` of the device at
+    /// `addr`, as for the EDID (offset first, then the bytes): the SCDC
+    /// of HDMI 2.0 monitors (0x54), whose status flags say whether the
+    /// monitor locks onto the clock and the three data channels.
+    pub fn read_reg(&self, addr: u8, offset: u8, buf: &mut [u8]) -> Result<(), String> {
+        self.write_to(u32::from(addr), &[offset])?;
+        self.read_from(u32::from(addr), buf)
+    }
+
     /// One read transaction from `addr`; longer than 32 bytes in chained
     /// transfers without a stop or a new start in between.
     pub fn read_from(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
