@@ -18,15 +18,10 @@
 // (redox-rpi#967, ddcbus/src/choice.rs).
 
 use std::process::ExitCode;
-use std::time::Duration;
 
 use fdt::Fdt;
 use vc4_ddcbus::Bus;
 use vc4_ddcbus::scheme::{self, Options};
-
-/// Tries after the first failed one, and the pause before each.
-const RETRIES: u32 = 2;
-const PAUSE: Duration = Duration::from_millis(30);
 
 fn scheme_exists(name: &str) -> bool {
     std::fs::read_dir("/scheme")
@@ -71,7 +66,7 @@ fn main() -> ExitCode {
         let fdt = Fdt::new(&dtb).map_err(|err| format!("no devicetree: {err:?}"))?;
         Bus::open(Some(&fdt), vc5)
     });
-    match scheme::serve_lazy(opener, Options { retries: RETRIES, pause: PAUSE }) {
+    match scheme::serve_lazy(opener, Options::shared()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             println!("ddcd: {err}");
