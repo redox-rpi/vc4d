@@ -239,6 +239,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
     // redox-rpi#824 step 2: 1280x720 on the BCM2837, then back unless kept.
     let mut switch = None;
+    // The BCM2711's changes while vc4d runs (mode720::Live).
+    let mut live = None;
     if let (Some(_), None, false, Some(after)) = (&edid, fake, vc5, mode720::wanted()) {
         match &same_bcm2837 {
             Some(same) => {
@@ -414,11 +416,18 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
         _ => None,
     };
-    // redox-rpi#824 step 3: /scheme/displaymode. Changes only on the BCM2837
-    // so far, and not while the HVS scales (/etc/vc4d-mode).
+    // redox-rpi#824 step 3: /scheme/displaymode. Changes on the BCM2837 and
+    // the BCM2711 (redox-rpi#671), not while the HVS scales (/etc/vc4d-mode).
     let mut modes = {
         let scaled = screen != (channel.width, channel.height);
-        let firmware = same_bcm2837.as_ref().filter(|s| s.hdmi.is_some() && !scaled).map(|s| s.timing);
+        let mut firmware = same_bcm2837.as_ref().filter(|s| s.hdmi.is_some() && !scaled).map(|s| s.timing);
+        // The BCM2711 (redox-rpi#671): changes from the mode on the screen
+        // (mode720::Live), when it is the monitor's preferred size, as after
+        // the native switch; the rate is measured at the first change.
+        if vc5 && fake.is_none() && !scaled {
+            let size = (channel.width, channel.height);
+            firmware = edid.as_ref().and_then(|e| e.preferred()).filter(|t| (t.hactive, t.vactive) == size).copied();
+        }
         modes_scheme(edid.as_ref(), firmware, channel, fake.is_some())
     };
     let mut mode_time = std::fs::OpenOptions::new()
@@ -464,6 +473,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     let result = change_mode(
                         &mut scheme,
                         &mut switch,
+                        &mut live,
                         fdt.as_ref(),
                         &mode_hvs,
                         channel.index,
@@ -598,6 +608,7 @@ fn modes_scheme(
 fn change_mode(
     scheme: &mut GraphicsScheme<Vc4Adapter>,
     switch: &mut Option<mode720_bcm2837::Switch>,
+    live: &mut Option<mode720::Live>,
     fdt: Option<&Fdt>,
     hvs: &Hvs,
     ch: usize,
@@ -607,6 +618,19 @@ fn change_mode(
     let firmware_list = if scheme.adapter_mut().fake {
         hvs.set_channel_size(ch, wanted.width, wanted.height);
         scheme.adapter_mut().firmware_list
+    } else if hvs.generation() == Gen::Vc5 {
+        // The BCM2711 (redox-rpi#671): the mode found at the first change
+        // is the one to come back to.
+        let fdt = fdt.ok_or("no devicetree")?;
+        if live.is_none() {
+            let list = scheme.adapter_mut().firmware_list;
+            *live = Some(mode720::Live::open(fdt, hvs, ch, list)?);
+        }
+        let live = live.as_mut().ok_or("no mode registers")?;
+        let result = live.set(fdt, hvs, &wanted, &format!("{wanted}"));
+        let list = live.firmware_list();
+        result?;
+        list
     } else {
         if switch.is_none() {
             // The first change: the firmware's mode is still on the screen.

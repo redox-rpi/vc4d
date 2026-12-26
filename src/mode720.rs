@@ -57,7 +57,11 @@ pub const P720: Timing = Timing {
 
 /// Where the display list for the switch goes: after vc4d's own three
 /// slots (adapter.rs), before the filter kernel.
-const SWITCH_LIST: usize = 0x980;
+// Above the adapter's list slots (0x700 to 0x9ff) and the filter kernel
+// (0xa00), as a change also happens while they are used (Live).
+const SWITCH_LIST: usize = 0xa40;
+/// The firmware's picture cut to the mode set now (Live).
+const FIRMWARE_CUT_LIST: usize = 0xa80;
 const PV_SIZE: usize = 0x100;
 
 // HDMI0 "hdmi" region.
@@ -694,3 +698,152 @@ fn switch_to(fdt: &Fdt, hvs: &Hvs, ch: usize, fw_t: &Timing, t: &Timing, what: &
     }
 }
 
+
+/// The first plane of the list at `from`, cut to `t`, as a list at `to`.
+fn cut_list(hvs: &Hvs, from: usize, to: usize, t: &Timing) {
+    let first = hvs::decode_list(hvs.generation(), &hvs.read_list(from, 32)).into_iter().next();
+    let list = match first {
+        Some(p) => hvs.list(&[Plane {
+            bus: p.bus,
+            pitch: p.pitch,
+            x: 0,
+            y: 0,
+            width: t.hactive.min(p.width),
+            height: t.vactive.min(p.height),
+            alpha: false,
+            scale: None,
+            yuv: None,
+        }]),
+        None => hvs.list(&[]),
+    };
+    hvs.write_dlist(to, &list);
+}
+
+/// The registers for `t`, or why vc4d cannot drive it.
+fn mode_target(t: &Timing) -> Result<Target<'_>, String> {
+    if t.interlaced {
+        return Err("interlaced".into());
+    }
+    if t.pixel_khz > NATIVE_MAX_KHZ {
+        return Err(format!("{} kHz pixel clock, above {NATIVE_MAX_KHZ} (no HDMI 2.0 scrambling)", t.pixel_khz));
+    }
+    let pv = vc4_mode::pv_bcm2711(t).map_err(|e| format!("pixel valve: {e:?}"))?;
+    let h = vc4_mode::hdmi_timing_bcm2711(t).map_err(|e| format!("HDMI timing: {e:?}"))?;
+    let tmds = u64::from(t.pixel_khz) * 1000;
+    Ok(Target::Mode { t, pv, hdmi: vc4_mode::hdmi_bcm2711_regs(&h), phy: vc4_mode::phy5(tmds) })
+}
+
+/// Mode changes while vc4d runs (/scheme/displaymode, redox-rpi#671 and
+/// #824): from the mode vc4d found on the screen when the first change
+/// came (the firmware's, or the native one) to a CEA-861 mode and back,
+/// with the checks and the way back of switch_to().
+pub struct Live {
+    b: Blocks,
+    ch: usize,
+    /// The mode found at the first change, its registers and list.
+    saved: Saved,
+    fw_t: Timing,
+    base: Base,
+    /// Clocks raised for a mode, with their old rates.
+    raised: Vec<(u32, u32)>,
+    /// The mode set now; None: the one found.
+    now: Option<Timing>,
+}
+
+impl Live {
+    /// Reads what changes need; writes nothing. `fw_list` is the list with
+    /// the picture of the mode found (the adapter's firmware list).
+    pub fn open(fdt: &Fdt, hvs: &Hvs, ch: usize, fw_list: usize) -> Result<Live, String> {
+        let fw_t = firmware_timing(fdt, hvs, ch).ok_or("the mode on the screen could not be read")?;
+        let b = Blocks::open(fdt).ok_or("HDMI0 regions not mapped")?;
+        let mut saved = save(&b, hvs, ch);
+        saved.hvs_list = fw_list;
+        let (hd_fps, hvs_fps) = measure(&b, hvs, ch);
+        if hd_fps == 0 || hvs_fps == 0 {
+            return Err("the frame counters do not run".into());
+        }
+        let scdc = scdc(fdt).ok().map(|(_, f)| f);
+        let base = Base { hz: fw_t.refresh_mhz().div_ceil(1000), hd_fps, hvs_fps, scdc };
+        println!(
+            "vc4d: mode5: live: found {}x{}@{}, {hvs_fps} HVS counts/s, {hd_fps} encoder frames/s",
+            fw_t.hactive,
+            fw_t.vactive,
+            base.hz
+        );
+        Ok(Live { b, ch, saved, fw_t, base, raised: Vec::new(), now: None })
+    }
+
+    /// The list with the picture of the mode found, in the mode set now.
+    pub fn firmware_list(&self) -> usize {
+        match self.now {
+            None => self.saved.hvs_list,
+            Some(_) => FIRMWARE_CUT_LIST,
+        }
+    }
+
+    /// The timing for `mode`: None is the mode found.
+    fn timing(&self, mode: &vc4_edid::Mode) -> Result<Option<Timing>, String> {
+        let t = &self.fw_t;
+        if (t.hactive, t.vactive, t.refresh_mhz().div_ceil(1000)) == (mode.width, mode.height, mode.hz) {
+            return Ok(None);
+        }
+        vc4_mode::cea_mode(mode).map(|(_, t)| Some(t)).ok_or_else(|| "vc4d has no timing for this mode".into())
+    }
+
+    /// Sets the mode and checks it. If a check fails, the mode before it
+    /// is set again and the reason returned. Until the caller writes its
+    /// next display list, the screen shows the bottom plane, cut to the
+    /// mode.
+    pub fn set(&mut self, fdt: &Fdt, hvs: &Hvs, mode: &vc4_edid::Mode, what: &str) -> Result<(), String> {
+        let (from, to) = (self.now, self.timing(mode)?);
+        if to == from {
+            return Ok(());
+        }
+        let ch = self.ch;
+        let old_t = from.unwrap_or(self.fw_t);
+        let new_t = to.unwrap_or(self.fw_t);
+        let new = match &to {
+            Some(t) => mode_target(t)?,
+            None => Target::Firmware(&self.saved),
+        };
+        let old = match &from {
+            Some(t) => mode_target(t)?,
+            None => Target::Firmware(&self.saved),
+        };
+        let hz = |t: &Timing| t.refresh_mhz().div_ceil(1000);
+        if to.is_some() {
+            let more = clocks(u64::from(new_t.pixel_khz) * 1000, what).ok_or("the HDMI clocks are too slow")?;
+            self.raised.extend(more);
+        }
+        let before = hvs.list_start(ch);
+        cut_list(hvs, before, SWITCH_LIST, &new_t);
+        println!(
+            "vc4d: mode5: {what}: {}x{}@{} to {}x{}@{}, switching (screen blank for a moment)",
+            old_t.hactive,
+            old_t.vactive,
+            hz(&old_t),
+            new_t.hactive,
+            new_t.vactive,
+            hz(&new_t)
+        );
+        // A mode: the cut list; the mode found: its own list.
+        apply(&self.b, hvs, ch, &new, &old_t);
+        let hw = Hw { b: &self.b, hvs, ch, fdt };
+        if !verify(hw, &new, &new_t, &self.base, what) {
+            println!("vc4d: mode5: restore: {what} failed its checks, back to the mode before");
+            apply(&self.b, hvs, ch, &old, &new_t);
+            hvs.set_list_start(ch, before);
+            verify(hw, &old, &old_t, &self.base, "restore");
+            return Err(format!("{what} failed its checks (the log names them)"));
+        }
+        if to.is_none() {
+            restore_clocks(&self.raised);
+            self.raised.clear();
+        } else {
+            cut_list(hvs, self.saved.hvs_list, FIRMWARE_CUT_LIST, &new_t);
+        }
+        println!("vc4d: mode5: {what}: PASS");
+        self.now = to;
+        Ok(())
+    }
+}
