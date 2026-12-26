@@ -366,6 +366,72 @@ fn refusals(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
     Ok(ok)
 }
 
+/// Jobs Mesa sends that the triangle does not cover: a part of the surface
+/// (min/max tiles, a scissored draw) and a depth-only target without a
+/// colour surface (a shadow map). Both as Linux's vc4_get_rcl() allows.
+fn partial_and_depth_only(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
+    let mut ok = true;
+    let (w, h) = (sc.width, sc.height);
+    let (tx, ty) = cl::tiles(w, h);
+    let fb = sc.fb.bytes();
+    let fill = |fb: &mut [u8]| {
+        for p in fb.chunks_exact_mut(4) {
+            p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        }
+    };
+    let pixel = |fb: &[u8], x: u32, y: u32| u32_at(fb, ((y * w + x) * 4) as usize);
+    // The top-left tile only (64x64): cleared there, untouched elsewhere.
+    fill(fb);
+    let mut s = job(sc);
+    (s.max_x_tile, s.max_y_tile) = (0, 0);
+    match dev.submit(&s) {
+        Ok(seqno) if check_only => say(&format!("PASS: tile 0,0 only: job {seqno} accepted (check only)")),
+        Ok(seqno) => {
+            let (inside, outside) = (pixel(fb, 1, 1), pixel(fb, w - 2, h - 2));
+            let good = inside == CLEAR && outside == 0xdead_beef;
+            say(&format!("{}: tile 0,0 only: job {seqno}, pixel 1,1 {inside:#010x} (clear), pixel {},{} {outside:#010x} (untouched)", if good { "PASS" } else { "FAIL" }, w - 2, h - 2));
+            ok &= good;
+        }
+        Err(errno) => {
+            say(&format!("FAIL: tile 0,0 only: SUBMIT_CL: {}", errno_name(errno)));
+            ok = false;
+        }
+    }
+    // Depth only: Z/S (T format) into its own BO, no colour store.
+    let zs_bits = 2 | 1 << 4; // VC4_LOADSTORE_TILE_BUFFER_ZS, T format
+    let zs_len = cl::loadstore_surface(zs_bits, w, h)? as usize;
+    let zs = dev.create_bo(zs_len).map_err(e("Z/S BO"))?;
+    fill(fb);
+    let mut s = job(sc);
+    s.bo_handles.push(zs);
+    s.color_write.hindex = uapi::NO_SURFACE;
+    s.zs_write = uapi::Surface { hindex: 6, offset: 0, bits: zs_bits, flags: 0 };
+    match dev.submit(&s) {
+        Ok(seqno) if check_only => say(&format!("PASS: depth only: job {seqno} accepted (check only)")),
+        Ok(seqno) => {
+            let untouched = fb[..(w * h * 4) as usize].chunks_exact(4).all(|p| u32_at(p, 0) == 0xdead_beef);
+            say(&format!("{}: depth only: job {seqno}, the colour BO untouched: {untouched}", if untouched { "PASS" } else { "FAIL" }));
+            ok &= untouched;
+        }
+        Err(errno) => {
+            say(&format!("FAIL: depth only: SUBMIT_CL: {}", errno_name(errno)));
+            ok = false;
+        }
+    }
+    let submit = |s: uapi::SubmitCl| dev.submit(&s).map(|_| ());
+    let mut s = job(sc);
+    s.color_write.hindex = uapi::NO_SURFACE;
+    ok &= refused("a job with neither a colour nor a Z/S write", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    s.max_x_tile = tx as u8;
+    ok &= refused("a tile past the surface", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    (s.min_y_tile, s.max_y_tile) = ((ty - 1) as u8, 0);
+    ok &= refused("a tile range that ends before it starts", submit(s), syscall::EINVAL);
+    let _ = dev.close_bo(zs);
+    Ok(ok)
+}
+
 fn main() {
     let (mut width, mut height, mut loops, mut check_only) = (256u32, 256u32, 1u32, false);
     let mut args = env::args().skip(1);
@@ -403,6 +469,7 @@ fn main() {
             ok &= draw(&dev, &sc, check_only, &format!("triangle {n} of {loops}"));
         }
         ok &= refusals(&dev, &sc, check_only)?;
+        ok &= partial_and_depth_only(&dev, &sc, check_only)?;
         ok &= draw(&dev, &sc, check_only, "triangle after the refused calls");
         Ok(ok)
     };
