@@ -126,6 +126,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::dma::Dma;
+use common::sgl::Sgl;
 use event::{EventQueue, user_data};
 use redox_scheme::scheme::{IntoTag as _, Op, SchemeState, SchemeSync};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
@@ -140,9 +141,8 @@ mod client;
 #[path = "v3d/csd.rs"]
 #[allow(dead_code)]
 mod csd;
-#[path = "v3d/uapi.rs"]
-#[allow(dead_code)]
-mod uapi;
+use vc4_v3d::uapi;
+use vc4_v3d::va::VaSpace;
 
 // Addresses as in v3dprobe (the Pi 400's devicetree).
 const HUB_PHYS: usize = 0xfec0_0000;
@@ -242,7 +242,14 @@ const PT_ENTRIES: usize = 1 << 20;
 /// BOs start above the first MiB (page 0 stays unmapped, as in Linux).
 const VA_START: u32 = 0x10_0000;
 const VA_END: u32 = 0x4000_0000;
-const BO_MAX: usize = 16 << 20;
+/// The largest BO: a 4096x4096 texture with 4 bytes per pixel (Mesa's
+/// largest texture). glmark2's shadow and refract scenes at 1920x1080 ask
+/// for a 3840x2160 depth texture, about 33 MB (redox-rpi#1549).
+const BO_MAX: usize = 64 << 20;
+/// BOs up to this size come from one contiguous piece of memory when the
+/// kernel has one; larger ones, and smaller ones when it has none, from
+/// pieces of up to 4 MiB (Sgl), which the V3D MMU maps page by page.
+const BO_CONTIGUOUS_MAX: usize = 16 << 20;
 /// Binner overflow chunks, as Linux (V3D_OVERFLOW_SIZE is 512 KiB there).
 const OVERFLOW_SIZE: usize = 512 * 1024;
 const OVERFLOW_CHUNKS_MAX: usize = 16;
@@ -331,29 +338,6 @@ fn power_up(pm: &Regs, asb: &Regs) {
     }
 }
 
-/// Gives a V3D address range back: sorted, merged with its neighbours, and
-/// handed back to the top (`next_va`) when it ends there, so freed ranges
-/// do not pile up (Test 600: 3 -> 23 ranges).
-fn release_va(free: &mut Vec<(u32, usize)>, next_va: &mut u32, va: u32, pages: usize) {
-    let end = |(va, pages): (u32, usize)| va + (pages * PAGE) as u32;
-    let i = free.partition_point(|&(v, _)| v < va);
-    free.insert(i, (va, pages));
-    if i + 1 < free.len() && end(free[i]) == free[i + 1].0 {
-        free[i].1 += free[i + 1].1;
-        free.remove(i + 1);
-    }
-    if i > 0 && end(free[i - 1]) == free[i].0 {
-        free[i - 1].1 += free[i].1;
-        free.remove(i);
-    }
-    if let Some(&last) = free.last()
-        && end(last) == *next_va
-    {
-        *next_va = last.0;
-        free.pop();
-    }
-}
-
 user_data! {
     enum IrqSource {
         Irq,
@@ -438,12 +422,25 @@ impl Irq {
 /// fmap offsets: the BO ID above this bit, the byte in the BO below.
 const MAP_ID_SHIFT: u32 = 32;
 
-/// A BO's memory: v3dd's own contiguous pages, or another driver's buffer
-/// imported through its PRIME fd (G4, redox-rpi#670).
+/// A BO's memory: v3dd's own contiguous pages, v3dd's own pages in
+/// pieces (large BOs), or another driver's buffer imported through its
+/// PRIME fd (G4, redox-rpi#670).
 enum Mem {
     Own(Dma<[u32]>),
+    Pieces(Pieces),
     Imported(Imported),
 }
+
+/// v3dd's own memory in physically contiguous pieces of up to 4 MiB,
+/// mapped at one virtual address in v3dd (uncached, as Dma), zeroed.
+struct Pieces {
+    sgl: Sgl,
+    bytes: usize,
+}
+
+// The Sgl's pointers only point into v3dd's own mapping, which lives as
+// long as the Sgl; the BO's lock guards every access.
+unsafe impl Send for Pieces {}
 
 /// Another driver's buffer (vc4d's scanout buffer), imported through the
 /// PRIME fd a client sent (sendfd): v3dd keeps the fd and its own mapping
@@ -491,6 +488,7 @@ impl std::ops::Deref for Mem {
     fn deref(&self) -> &[u32] {
         match self {
             Mem::Own(dma) => dma,
+            Mem::Pieces(p) => unsafe { std::slice::from_raw_parts(p.sgl.as_ptr() as *const u32, p.bytes / 4) },
             Mem::Imported(imp) => unsafe { std::slice::from_raw_parts(imp.addr as *const u32, imp.bytes / 4) },
         }
     }
@@ -500,6 +498,7 @@ impl std::ops::DerefMut for Mem {
     fn deref_mut(&mut self) -> &mut [u32] {
         match self {
             Mem::Own(dma) => dma,
+            Mem::Pieces(p) => unsafe { std::slice::from_raw_parts_mut(p.sgl.as_ptr() as *mut u32, p.bytes / 4) },
             Mem::Imported(imp) => unsafe { std::slice::from_raw_parts_mut(imp.addr as *mut u32, imp.bytes / 4) },
         }
     }
@@ -557,6 +556,8 @@ struct Bo {
 #[derive(Default)]
 struct Stats {
     bos: u64,
+    /// BOs made of pieces (Sgl) instead of one contiguous range.
+    pieces_bos: u64,
     frees: u64,
     jobs: u64,
     failed_jobs: u64,
@@ -588,9 +589,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// its own on its first BO, so a job reaches only its own client's BOs.
 struct Space {
     pt: Dma<[u32]>,
-    /// Free V3D address ranges (VA, pages), first fit.
-    free_va: Vec<(u32, usize)>,
-    next_va: u32,
+    /// The V3D addresses of this space (vc4-v3d's `va`, host tests).
+    va: VaSpace,
 }
 
 /// v3dd's own space: the MMU uses it when no client's is loaded. It holds
@@ -640,28 +640,13 @@ struct V3d {
 impl Space {
     fn new() -> std::result::Result<Space, String> {
         match Dma::<[u32]>::zeroed_slice(PT_ENTRIES) {
-            Ok(dma) => Ok(Space { pt: unsafe { dma.assume_init() }, free_va: Vec::new(), next_va: VA_START }),
+            Ok(dma) => Ok(Space { pt: unsafe { dma.assume_init() }, va: VaSpace::new(VA_START, VA_END) }),
             Err(err) => Err(format!("no 4 MiB of contiguous memory for a page table: {err:?}")),
         }
     }
 
     fn alloc_va(&mut self, pages: usize) -> Option<u32> {
-        if let Some(i) = self.free_va.iter().position(|&(_, n)| n >= pages) {
-            let (va, n) = self.free_va[i];
-            if n == pages {
-                self.free_va.remove(i);
-            } else {
-                self.free_va[i] = (va + (pages * PAGE) as u32, n - pages);
-            }
-            return Some(va);
-        }
-        let va = self.next_va;
-        let end = va.checked_add((pages * PAGE) as u32)?;
-        if end > VA_END {
-            return None;
-        }
-        self.next_va = end;
-        Some(va)
+        self.va.alloc(pages)
     }
 
     fn map(&mut self, va: u32, phys: usize, pages: usize) {
@@ -738,15 +723,32 @@ impl Mmu {
             return Err(format!("size {bytes} not in 1..={BO_MAX}"));
         }
         let pages = bytes.div_ceil(PAGE);
-        let mem = match Dma::<[u32]>::zeroed_slice(pages * PAGE / 4) {
-            Ok(dma) => unsafe { dma.assume_init() },
-            Err(err) => return Err(format!("no contiguous memory: {err:?}")),
+        let contiguous = if bytes <= BO_CONTIGUOUS_MAX {
+            Dma::<[u32]>::zeroed_slice(pages * PAGE / 4).ok().map(|dma| unsafe { dma.assume_init() })
+        } else {
+            None
+        };
+        let mem = match contiguous {
+            Some(dma) => Mem::Own(dma),
+            None => {
+                let sgl = Sgl::new(pages * PAGE).map_err(|err| format!("no memory for {bytes} bytes: {err:?}"))?;
+                lock(&self.stats).pieces_bos += 1;
+                Mem::Pieces(Pieces { sgl, bytes: pages * PAGE })
+            }
         };
         let table = self.spaces.get_mut(&space).ok_or_else(|| format!("no address space {space}"))?;
         let va = table.alloc_va(pages).ok_or("V3D address space full")?;
-        table.map(va, mem.physical(), pages);
+        match &mem {
+            Mem::Own(dma) => table.map(va, dma.physical(), pages),
+            Mem::Pieces(p) => {
+                for chunk in p.sgl.chunks() {
+                    table.map(va + chunk.offset as u32, chunk.phys, chunk.length.div_ceil(PAGE));
+                }
+            }
+            Mem::Imported(_) => unreachable!(),
+        }
         lock(&self.stats).bos += 1;
-        let bo = Bo { mem: Mem::Own(mem), va, pages, space };
+        let bo = Bo { mem, va, pages, space };
         if !self.flush_if_loaded(space) {
             self.free_bo(bo);
             return Err("MMU flush did not finish".into());
@@ -772,7 +774,7 @@ impl Mmu {
     fn free_bo(&mut self, bo: Bo) {
         if let Some(table) = self.spaces.get_mut(&bo.space) {
             table.unmap(bo.va, bo.pages);
-            release_va(&mut table.free_va, &mut table.next_va, bo.va, bo.pages);
+            table.va.release(bo.va, bo.pages);
         }
         self.flush_if_loaded(bo.space);
         lock(&self.stats).frees += 1;
@@ -1421,7 +1423,7 @@ fn submit_job(shared: &Shared, queue: &mut VecDeque<Job>, next_job: &mut u64, id
         .values()
         .filter_map(|bo| match &bo.mem {
             Mem::Imported(imp) => Some((imp.addr, imp.bytes)),
-            Mem::Own(_) => None,
+            Mem::Own(_) | Mem::Pieces(_) => None,
         })
         .collect();
     queue.push_back(Job { id: job, client: id, space, kind, imported });
@@ -1699,7 +1701,7 @@ impl V3dScheme {
                 };
                 let s = lock(&shared.stats);
                 Ok(Answer::Now(format!(
-                    "bos {} frees {} jobs {} cl_jobs {} failed {} mmu_faults {} resets {} job_us_max {} outomem {} overflow_chunks {} spaces {} spaces_made {} space_loaded {} irq {} irqs {} irq_wakeups {} timer_wakeups {} maps {} unmaps {} live_bos {} submitted {} done_through {} queued {} running {} zombies {}",
+                    "bos {} frees {} jobs {} cl_jobs {} failed {} mmu_faults {} resets {} job_us_max {} outomem {} overflow_chunks {} spaces {} spaces_made {} space_loaded {} irq {} irqs {} irq_wakeups {} timer_wakeups {} maps {} unmaps {} live_bos {} submitted {} done_through {} queued {} running {} zombies {} pieces_bos {}",
                     s.bos,
                     s.frees,
                     s.jobs,
@@ -1725,7 +1727,8 @@ impl V3dScheme {
                     *done_through,
                     queue.len(),
                     running.map_or("-".into(), |job| job.to_string()),
-                    zombies.len()
+                    zombies.len(),
+                    s.pieces_bos
                 )))
             }
             _ => Err(format!("unknown command: {line}")),
@@ -1795,6 +1798,7 @@ impl V3dScheme {
             uapi::CREATE_BO => {
                 let (mut arg, _) = uapi::read::<uapi::CreateBo>(payload).ok_or_else(einval)?;
                 if arg.flags != 0 || arg.size == 0 || arg.size as usize > BO_MAX {
+                    say(&format!("client {id}: CREATE_BO: flags {:#x}, size {} not in 1..={BO_MAX}", arg.flags, arg.size));
                     return Err(einval());
                 }
                 let (handle, va) = client_bo(&shared, client, arg.size as usize).map_err(|err| {
@@ -2286,6 +2290,8 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
     let core = Regs::map(CORE0_PHYS, 0x4000, "core0");
     let h1 = hub.read(V3D_HUB_IDENT1);
     watchdog.stop();
+    // Test rows check for this line (redox-rpi#1549).
+    say(&format!("watchdog armed: SoC reset after {WATCHDOG_SECS} s, around the power-up (done) and around each job"));
     let ver = (h1 & 0xf) * 10 + ((h1 >> 4) & 0xf);
     if ver < 41 {
         fail(&format!("V3D version {ver} (HUB_IDENT1 {h1:#x})"));
