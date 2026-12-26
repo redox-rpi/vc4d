@@ -219,6 +219,20 @@ pub fn start(bus: Bus) {
     }
 }
 
+/// Serves /scheme/ddc on a thread of its own and opens the bus with
+/// `opener` at the first open (vc4d on the BCM2711 without its EDID read,
+/// redox-rpi/vc4d#63).
+pub fn start_lazy(opener: Opener, options: Options) {
+    let spawned = thread::Builder::new().name("ddc".into()).spawn(move || {
+        if let Err(err) = serve(None, Some(opener), options) {
+            log!("ddc: {err}, /scheme/ddc gone");
+        }
+    });
+    if let Err(err) = spawned {
+        log!("ddc: no thread: {err}");
+    }
+}
+
 /// Serves /scheme/ddc on this thread and opens the bus with `opener` at
 /// the first open (ddcd).
 pub fn serve_lazy(opener: Opener, options: Options) -> std::result::Result<(), String> {

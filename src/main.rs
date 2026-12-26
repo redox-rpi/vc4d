@@ -136,13 +136,28 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         vc4_ddcbus::open_bus(fdt.as_ref(), vc5)
     };
     let edid = bus.as_ref().and_then(vc4_ddcbus::log_edid);
-    // After the EDID read the bus belongs to /scheme/ddc (DDC/CI).
+    // After the EDID read the bus belongs to /scheme/ddc (DDC/CI). On the
+    // BCM2711 without the EDID read, /scheme/ddc takes the bus only at its
+    // first use (`ddc set input 15`), as ddcd does: ddcd steps back when vc4d
+    // is the display driver, so nobody served it before (vc4d#63).
+    let ddcci = !env::var("VC4D_DDCCI").is_ok_and(|v| v == "off");
     if let Some(bus) = bus {
-        if env::var("VC4D_DDCCI").is_ok_and(|v| v == "off") {
-            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
-        } else {
+        if ddcci {
             vc4_ddcbus::scheme::start(bus);
+        } else {
+            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
         }
+    } else if vc5 && ddcci && !env::var("VC4D_EDID").is_ok_and(|v| v == "off") {
+        println!("vc4d: ddc: /scheme/ddc opens HDMI0's DDC bus at its first use");
+        let opener: vc4_ddcbus::scheme::Opener = Box::new(|| {
+            let dtb = std::fs::read("/scheme/kernel.dtb").map_err(|err| format!("no devicetree: {err}"))?;
+            let fdt = Fdt::new(&dtb).map_err(|err| format!("no devicetree: {err:?}"))?;
+            vc4_ddcbus::Bus::open(Some(&fdt), true)
+        });
+        vc4_ddcbus::scheme::start_lazy(
+            opener,
+            vc4_ddcbus::scheme::Options { retries: 2, pause: std::time::Duration::from_millis(30) },
+        );
     }
     let bus_addr = fdt
         .as_ref()
