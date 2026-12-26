@@ -279,7 +279,7 @@ static CACHED: AtomicBool = AtomicBool::new(true);
 fn alloc_cached(bytes: usize) -> std::result::Result<Cached, String> {
     let len = bytes.div_ceil(PAGE).max(1) * PAGE;
     let fd = common::memory_root_fd()
-        .openat("zeroed@wb?phys_contiguous", syscall::flag::O_CLOEXEC as i32, 0)
+        .openat("zeroed@wb?phys_contiguous", 0, 0) // closed right after the mmap
         .map_err(|err| format!("no contiguous cached memory for {len} bytes: {err}"))?;
     let map = syscall::Map { offset: 0, size: len, flags: MapFlags::PROT_READ | MapFlags::PROT_WRITE | MapFlags::MAP_PRIVATE, ..Default::default() };
     let addr = unsafe { syscall::fmap(fd.raw(), &map) }.map_err(|err| format!("mmap of {len} bytes: {err}"))?;
