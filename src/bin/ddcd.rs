@@ -31,10 +31,14 @@ use fdt::Fdt;
 use vc4_ddcbus::Bus;
 use vc4_ddcbus::scheme::{self, Options};
 
-fn scheme_exists(name: &str) -> bool {
-    std::fs::read_dir("/scheme")
-        .map(|dir| dir.flatten().any(|entry| entry.file_name() == name))
-        .unwrap_or(false)
+/// Whether a live driver serves /scheme/ddc. The name stays in /scheme after
+/// its ddcd ended (opens then fail with ENODEV), so ask the scheme: a path
+/// below it is refused with EACCES before any bus access (ddcbus/scheme.rs).
+fn ddc_alive() -> bool {
+    match std::fs::File::open("/scheme/ddc/probe") {
+        Ok(_) => true,
+        Err(err) => !matches!(err.raw_os_error(), Some(2 | 19)) // ENOENT, ENODEV
+    }
 }
 
 fn devicetree() -> Vec<u8> {
@@ -67,7 +71,7 @@ fn background() -> ExitCode {
     };
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
-        if scheme_exists("ddc") {
+        if ddc_alive() {
             println!("ddcd: started, /scheme/ddc is there");
             return ExitCode::SUCCESS;
         }
@@ -94,7 +98,7 @@ fn main() -> ExitCode {
         println!("ddcd: vc4d is the display driver (DISPLAY_DRIVER=vc4d), it serves /scheme/ddc");
         return ExitCode::SUCCESS;
     }
-    if scheme_exists("ddc") {
+    if ddc_alive() {
         println!("ddcd: /scheme/ddc is there already (vc4d or ddcd), nothing to do");
         return ExitCode::SUCCESS;
     }
