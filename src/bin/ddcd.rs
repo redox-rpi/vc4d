@@ -24,6 +24,7 @@
 // started ddcd must not keep this one's stdout and stderr.
 
 use std::fs::OpenOptions;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -53,16 +54,31 @@ fn log_output() -> Stdio {
     }
 }
 
+unsafe extern "C" {
+    // relibc (and any libc): a new session, so no terminal and no process
+    // group of the caller's.
+    fn setsid() -> i32;
+}
+
 /// Starts ddcd again without --background, detached from this process's
-/// output, and waits up to 5 s for its /scheme/ddc.
+/// output and session, and waits up to 5 s for its /scheme/ddc. Without its
+/// own session it stays in the caller's process group, and ptyd's SIGHUP to
+/// that group when the terminal (a devsh command, an SSH login) closes ends
+/// it (pi-tests Test 1421).
 fn background() -> ExitCode {
     let exe = std::env::current_exe().unwrap_or_else(|_| "/usr/bin/ddcd".into());
-    let mut child = match Command::new(&exe)
-        .stdin(Stdio::null())
-        .stdout(log_output())
-        .stderr(log_output())
-        .spawn()
-    {
+    let mut command = Command::new(&exe);
+    command.stdin(Stdio::null()).stdout(log_output()).stderr(log_output());
+    // SAFETY: setsid is async-signal-safe and touches no memory of ours.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             println!("ddcd: cannot start {}: {err}", exe.display());
