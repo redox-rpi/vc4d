@@ -16,8 +16,16 @@
 //
 // Environment: DDCD=off ends it at once, and so does DISPLAY_DRIVER=vc4d
 // (redox-rpi#967, ddcbus/src/choice.rs).
+//
+// `ddcd --background` starts ddcd as a process of its own, with its output
+// in the system log, and returns once /scheme/ddc is there: for the
+// package's trigger, so `ddc` works right after `pkg install ddc`, without
+// a reboot (redox-rpi#1741). pkg waits for the trigger's output, so the
+// started ddcd must not keep this one's stdout and stderr.
 
-use std::process::ExitCode;
+use std::fs::OpenOptions;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use fdt::Fdt;
 use vc4_ddcbus::Bus;
@@ -31,6 +39,46 @@ fn scheme_exists(name: &str) -> bool {
 
 fn devicetree() -> Vec<u8> {
     std::fs::read("/scheme/kernel.dtb").unwrap_or_default()
+}
+
+/// The system log for a ddcd started with --background, else nothing.
+fn log_output() -> Stdio {
+    match OpenOptions::new().write(true).open("/scheme/log") {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    }
+}
+
+/// Starts ddcd again without --background, detached from this process's
+/// output, and waits up to 5 s for its /scheme/ddc.
+fn background() -> ExitCode {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "/usr/bin/ddcd".into());
+    let mut child = match Command::new(&exe)
+        .stdin(Stdio::null())
+        .stdout(log_output())
+        .stderr(log_output())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            println!("ddcd: cannot start {}: {err}", exe.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if scheme_exists("ddc") {
+            println!("ddcd: started, /scheme/ddc is there");
+            return ExitCode::SUCCESS;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            println!("ddcd: ended without /scheme/ddc ({status}), see the system log");
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("ddcd: runs, but no /scheme/ddc after 5 s");
+    ExitCode::FAILURE
 }
 
 fn main() -> ExitCode {
@@ -47,8 +95,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if scheme_exists("ddc") {
-        println!("ddcd: /scheme/ddc is there already (vc4d), nothing to do");
+        println!("ddcd: /scheme/ddc is there already (vc4d or ddcd), nothing to do");
         return ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).is_some_and(|a| a == "--background") {
+        return background();
     }
     let dtb = devicetree();
     let Ok(fdt) = Fdt::new(&dtb) else {

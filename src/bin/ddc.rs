@@ -35,6 +35,12 @@ fn describe(vcp: &ddcci::Vcp) -> String {
     format!("VCP {:#04x}{name}: {value}, max {}", vcp.code, vcp.max)
 }
 
+fn scheme_exists(name: &str) -> bool {
+    std::fs::read_dir("/scheme")
+        .map(|dir| dir.flatten().any(|entry| entry.file_name() == name))
+        .unwrap_or(false)
+}
+
 fn usage() -> ExitCode {
     eprintln!("usage: ddc detect | get <code> | set <code> <value> | caps");
     eprintln!("codes: brightness contrast input volume power version, or 0x-hex / decimal");
@@ -51,6 +57,12 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     if !known {
         return Err(String::new());
+    }
+    if !scheme_exists("ddc") {
+        return Err("/scheme/ddc is not there, so ddcd does not run (and vc4d is not the display \
+                    driver). Start it as root with `ddcd --background`, or reboot: its service \
+                    starts it at boot"
+            .into());
     }
     let mut mon = Monitor::open()?;
     match args {
