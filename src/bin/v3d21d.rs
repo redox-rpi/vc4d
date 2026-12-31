@@ -10,8 +10,16 @@
 // or write any memory. So, as Linux's vc4 driver does:
 // - Only root may open /scheme/v3d. Each open file has its own BOs, named
 //   by handles that mean nothing in another file.
-// - BOs are physically contiguous memory (common::dma, uncached on
-//   aarch64, so neither the CPU nor V3D needs a cache flush). A client
+// - BOs are physically contiguous memory. A client's own BOs
+//   (CREATE_BO) are normal cached memory: Mesa reads rendered frames back
+//   (a window's copy, glReadPixels), and reading uncached memory took
+//   8 ms for an 800x600 frame (redox-rpi#1549, Pi test 1329). V3D does
+//   not snoop the CPU caches, so v3d21d cleans and invalidates them over
+//   every cached BO of a job before and after the job, as for imported
+//   BOs. A client maps a BO with the memory type of v3d21d's mapping.
+//   v3d21d's own memory (control lists, shader code, tile state) stays
+//   uncached (common::dma). V3D21D_CACHED=0 or /etc/v3d21d-uncached
+//   gives clients uncached BOs again. A client
 //   maps a BO with fmap on its file at the offset MMAP_BO answers
 //   (handle << 32), MAP_SHARED.
 // - Shaders come only through CREATE_SHADER_BO: the daemon copies the code
@@ -248,6 +256,47 @@ impl Irq {
 enum Mem {
     Own(Dma<[u8]>),
     Imported(Imported),
+    Cached(Cached),
+}
+
+/// A client's BO in normal cached memory, physically contiguous.
+struct Cached {
+    addr: usize,
+    bytes: usize,
+    physical: usize,
+}
+
+impl Drop for Cached {
+    fn drop(&mut self) {
+        let _ = unsafe { syscall::funmap(self.addr, self.bytes) };
+    }
+}
+
+/// Client BOs in cached memory (the default), or uncached as before.
+static CACHED: AtomicBool = AtomicBool::new(true);
+
+/// Zeroed, physically contiguous, write-back cached memory, whole pages.
+fn alloc_cached(bytes: usize) -> std::result::Result<Cached, String> {
+    let len = bytes.div_ceil(PAGE).max(1) * PAGE;
+    let fd = common::memory_root_fd()
+        .openat("zeroed@wb?phys_contiguous", 0, 0) // closed right after the mmap
+        .map_err(|err| format!("no contiguous cached memory for {len} bytes: {err}"))?;
+    let map = syscall::Map { offset: 0, size: len, flags: MapFlags::PROT_READ | MapFlags::PROT_WRITE | MapFlags::MAP_PRIVATE, ..Default::default() };
+    let addr = unsafe { syscall::fmap(fd.raw(), &map) }.map_err(|err| format!("mmap of {len} bytes: {err}"))?;
+    let mut cached = Cached { addr, bytes: len, physical: 0 };
+    let translate = common::VirtaddrTranslationHandle::new().map_err(|err| format!("translation handle: {err}"))?;
+    for page in 0..len / PAGE {
+        let phys = translate.translate(addr + page * PAGE).map_err(|err| format!("page {page}: {err}"))?;
+        if page == 0 {
+            cached.physical = phys;
+        } else if phys != cached.physical + page * PAGE {
+            return Err(format!("page {page} at {phys:#x}, not contiguous after {:#x}", cached.physical));
+        }
+    }
+    // The zeroes may still sit in the CPU caches: write them out, so V3D
+    // never reads older memory under them.
+    clean_invalidate(addr, len);
+    Ok(cached)
 }
 
 /// A vc4d buffer, mapped into v3d21d through its PRIME fd, which stays
@@ -270,6 +319,7 @@ impl Mem {
         match self {
             Mem::Own(dma) => dma.physical(),
             Mem::Imported(imp) => imp.physical,
+            Mem::Cached(c) => c.physical,
         }
     }
 }
@@ -280,6 +330,7 @@ impl std::ops::Deref for Mem {
         match self {
             Mem::Own(dma) => dma,
             Mem::Imported(imp) => unsafe { std::slice::from_raw_parts(imp.addr as *const u8, imp.bytes) },
+            Mem::Cached(c) => unsafe { std::slice::from_raw_parts(c.addr as *const u8, c.bytes) },
         }
     }
 }
@@ -390,10 +441,12 @@ impl Bo {
         let at = self.code;
         cl::Bo { bus: self.bus() + at as u32, size: self.size, data: &self.mem[at..at + self.size as usize], shader }
     }
-    /// An imported BO's range in v3d21d, for cache maintenance.
+    /// A cached BO's range in v3d21d (imported or a client's own), for
+    /// cache maintenance.
     fn imported(&self) -> Option<(usize, usize)> {
         match &self.mem {
             Mem::Imported(imp) => Some((imp.addr, imp.bytes)),
+            Mem::Cached(c) => Some((c.addr, c.bytes)),
             Mem::Own(_) => None,
         }
     }
@@ -845,8 +898,12 @@ impl V3d21 {
                 if size == 0 || size > MAX_BO || flags != 0 {
                     return Err(refuse(id, "CREATE_BO", format!("size {size}, flags {flags:#x}"), EINVAL));
                 }
-                let mem = alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?;
-                let handle = self.insert(id, Bo { mem: Mem::Own(mem), size: size as u32, fragment: None, vertex: None, code: 0, view: None })?;
+                let mem = if CACHED.load(Ordering::Relaxed) {
+                    Mem::Cached(alloc_cached(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?)
+                } else {
+                    Mem::Own(alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?)
+                };
+                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None, code: 0, view: None })?;
                 p[8..12].copy_from_slice(&handle.to_le_bytes());
                 Ok(0)
             }
@@ -1157,8 +1214,8 @@ impl V3d21 {
                 stats(id, |st| st.checked += 1);
             }
             Some(g) => match {
-                // Imported BOs are cached memory: V3D sees what the CPU
-                // wrote, and the CPU then reads what V3D wrote.
+                // Imported and clients' own BOs are cached memory: V3D sees
+                // what the CPU wrote, and the CPU then reads what V3D wrote.
                 let imported: Vec<(usize, usize)> = own.iter().filter_map(|b| b.imported()).collect();
                 imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
                 let ran = g.run(n, bin.map(|b| (b.0, b.1)), (bus(&rcl_mem), rcl.len() as u32));
@@ -1305,6 +1362,10 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
         DEBUG.store(true, Ordering::Relaxed);
         DEBUG_ALWAYS.store(true, Ordering::Relaxed);
     }
+    if std::env::var("V3D21D_CACHED").is_ok_and(|v| v == "0") || std::path::Path::new("/etc/v3d21d-uncached").exists() {
+        CACHED.store(false, Ordering::Relaxed);
+    }
+    say(&format!("client BOs: {}", if CACHED.load(Ordering::Relaxed) { "cached, caches cleaned around each job" } else { "uncached (V3D21D_CACHED=0 or /etc/v3d21d-uncached)" }));
     let dtb = fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let bcm2837 = fdt::Fdt::new(&dtb).ok().is_some_and(|f| f.root().compatible().all().any(|c| c == "brcm,bcm2837"));
     if !bcm2837 {
