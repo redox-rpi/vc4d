@@ -32,6 +32,9 @@ use super::qpu::{Kind, ShaderInfo};
 pub const VERSION: u64 = 0x00;
 pub const GET_CAP: u64 = 0x0C;
 pub const GEM_CLOSE: u64 = 0x09;
+/// PRIME_FD_TO_HANDLE: with both fds on the display scheme (the check of
+/// a PRIME fd), or with no payload, the handle of the last fd sent.
+pub const PRIME_FD_TO_HANDLE: u64 = 0x2E;
 pub const SUBMIT_CL: u64 = 0x40;
 pub const WAIT_SEQNO: u64 = 0x41;
 pub const WAIT_BO: u64 = 0x42;
@@ -459,6 +462,8 @@ pub const DRIVER_DESC: &str = "Broadcom VC4 graphics";
 pub const VERSION_BYTES: usize = 40;
 /// DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE.
 pub const CAP_PRIME: u64 = 0x5;
+/// DRM_PRIME_CAP_IMPORT: v3d21d imports vc4d's buffers, exports none.
+pub const PRIME_CAP_IMPORT: u64 = 1;
 pub const CAP_SYNCOBJ: u64 = 0x13;
 pub const CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 

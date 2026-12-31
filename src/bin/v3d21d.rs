@@ -74,8 +74,22 @@
 // on to SUBMIT_CL. Such a BO is never a checked shader, so no job can run
 // it: the shader record check refuses the job.
 //
-// DRM_IOCTL_VERSION answers "vc4" and GET_CAP answers 0 (no PRIME, no
-// sync objects), so libdrm and Mesa's loader find the vc4 driver.
+// DRM_IOCTL_VERSION answers "vc4", so libdrm and Mesa's loader find the vc4
+// driver. GET_CAP: PRIME import, no sync objects (Mesa waits by seqno).
+//
+// Display buffers (redox-rpi#1113, as v3dd for the Pi 400, #670): a client
+// can hand v3d21d a PRIME fd of a vc4d dumb buffer (relibc sends it when
+// PRIME_FD_TO_HANDLE names another driver's fd, experiment drm-prime).
+// v3d21d checks that it is one by asking /scheme/display.vc4 to import it
+// (check_prime_fd()), maps it, and looks up its physical pages. V3D 2.1
+// has no MMU, so the pages must be contiguous; the BO then lies at
+// RAM_BUS | physical address like any other, and V3D renders straight
+// into memory the display shows. Such a BO can be a render target, a
+// texture or vertex data; it is never a shader (CREATE_SHADER_BO makes
+// BOs of its own). vc4d's buffers are normal cached memory, because the
+// CPU draws into them too, so v3d21d cleans and invalidates the CPU caches
+// over a job's imported BOs before and after the job. The fd stays open
+// while the BO exists, so the buffer outlives the display's handle.
 //
 // If V3D does not power up (QEMU has none), v3d21d serves the scheme
 // anyway with jobs checked but never run, and GET_PARAM V3D_IDENT0
@@ -229,8 +243,130 @@ impl Irq {
     }
 }
 
+/// A BO's memory: v3d21d's own, or another driver's buffer imported
+/// through a PRIME fd.
+enum Mem {
+    Own(Dma<[u8]>),
+    Imported(Imported),
+}
+
+/// A vc4d buffer, mapped into v3d21d through its PRIME fd, which stays
+/// open: the fd keeps the buffer alive.
+struct Imported {
+    _file: File,
+    addr: usize,
+    bytes: usize,
+    physical: usize,
+}
+
+impl Drop for Imported {
+    fn drop(&mut self) {
+        let _ = unsafe { syscall::funmap(self.addr, self.bytes) };
+    }
+}
+
+impl Mem {
+    fn physical(&self) -> usize {
+        match self {
+            Mem::Own(dma) => dma.physical(),
+            Mem::Imported(imp) => imp.physical,
+        }
+    }
+}
+
+impl std::ops::Deref for Mem {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Mem::Own(dma) => dma,
+            Mem::Imported(imp) => unsafe { std::slice::from_raw_parts(imp.addr as *const u8, imp.bytes) },
+        }
+    }
+}
+
+/// Cleans and invalidates the CPU's data cache over a range, to the point
+/// of coherency, as v3dd does: before a job, so V3D (which reads and
+/// writes past the CPU caches) sees what the CPU wrote; after it, so the
+/// CPU reads no stale lines. User space may: the bootloader sets
+/// SCTLR_EL1.UCI.
+fn clean_invalidate(addr: usize, bytes: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let line = 4usize << ((ctr >> 16) & 0xf);
+        let mut at = addr & !(line - 1);
+        while at < addr + bytes {
+            core::arch::asm!("dc civac, {}", in(reg) at);
+            at += line;
+        }
+        core::arch::asm!("dsb sy");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (addr, bytes);
+}
+
+/// The largest buffer v3d21d imports: two 1920x1080 XRGB8888 screens'
+/// worth; physically contiguous anyway.
+const IMPORT_MAX: usize = 32 << 20;
+
+/// The display scheme whose buffers v3d21d imports.
+const IMPORT_SCHEME: &str = "/scheme/display.vc4";
+
+/// The VT v3d21d opens on the display scheme to check a PRIME fd (as
+/// v3dd): opening it only creates its state in driver-graphics, and no
+/// console has a VT number this high.
+const CHECK_VT: usize = 0xFFFF;
+
+/// v3dd's check_prime_fd(): a PRIME fd's own answers (fpath, fstat) come
+/// from whichever scheme owns it and prove nothing. v3d21d opens the
+/// display scheme itself and asks it to import the fd, with both fds in
+/// one call: the kernel allows that only for fds of one scheme (EXDEV
+/// otherwise), and driver-graphics refuses an fd that is not one of its
+/// exported buffers. Its handle goes when v3d21d's display fd closes.
+fn check_prime_fd(file: &File) -> std::result::Result<(), String> {
+    let display = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("{IMPORT_SCHEME}/{CHECK_VT}"))
+        .map_err(|err| format!("{IMPORT_SCHEME}: open: {err}"))?;
+    let fds = [display.as_raw_fd() as usize, file.as_raw_fd() as usize];
+    match syscall::call_wo(&fds[..], &[], syscall::CallFlags::empty(), &[uapi::PRIME_FD_TO_HANDLE]) {
+        Ok(_) => Ok(()),
+        Err(err) if err.errno == syscall::error::EXDEV => Err(format!("the fd is not {IMPORT_SCHEME}'s")),
+        Err(err) => Err(format!("the fd is {IMPORT_SCHEME}'s but no buffer ({err})")),
+    }
+}
+
+/// Maps a checked PRIME fd and finds its physical pages: they must be
+/// contiguous, as V3D 2.1 has no MMU.
+fn import(file: File) -> std::result::Result<Imported, String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = file;
+    let bytes = file.seek(SeekFrom::End(0)).map_err(|err| format!("size: {err}"))? as usize;
+    if bytes == 0 || bytes > IMPORT_MAX || bytes % PAGE != 0 {
+        return Err(format!("buffer of {bytes} bytes (whole pages, at most {IMPORT_MAX})"));
+    }
+    let map = syscall::Map { offset: 0, size: bytes, flags: MapFlags::PROT_READ | MapFlags::PROT_WRITE | MapFlags::MAP_SHARED, ..Default::default() };
+    let addr = unsafe { syscall::fmap(file.as_raw_fd() as usize, &map) }.map_err(|err| format!("fmap: {err}"))?;
+    let mut imported = Imported { _file: file, addr, bytes, physical: 0 };
+    let translate = common::VirtaddrTranslationHandle::new().map_err(|err| format!("translation handle: {err}"))?;
+    for page in 0..bytes / PAGE {
+        let phys = translate.translate(addr + page * PAGE).map_err(|err| format!("page {page}: {err}"))?;
+        if page == 0 {
+            imported.physical = phys;
+        } else if phys != imported.physical + page * PAGE {
+            return Err(format!("page {page} at {phys:#x}, not contiguous after {:#x}: V3D 2.1 has no MMU", imported.physical));
+        }
+    }
+    if imported.physical + bytes > 1 << 30 {
+        return Err(format!("at {:#x}, above the 1 GiB V3D sees", imported.physical));
+    }
+    Ok(imported)
+}
+
 struct Bo {
-    mem: Dma<[u8]>,
+    mem: Mem,
     /// Bytes the client asked for; the BO is whole pages.
     size: u32,
     /// Set for a shader BO: what the check found, per stage.
@@ -254,6 +390,13 @@ impl Bo {
         let at = self.code;
         cl::Bo { bus: self.bus() + at as u32, size: self.size, data: &self.mem[at..at + self.size as usize], shader }
     }
+    /// An imported BO's range in v3d21d, for cache maintenance.
+    fn imported(&self) -> Option<(usize, usize)> {
+        match &self.mem {
+            Mem::Imported(imp) => Some((imp.addr, imp.bytes)),
+            Mem::Own(_) => None,
+        }
+    }
 }
 
 /// Zeroed, physically contiguous memory, whole pages.
@@ -267,6 +410,9 @@ struct Client {
     next: u32,
     /// Shader BOs created, for the code offset of the next one.
     shaders: u32,
+    /// The BO of the last imported PRIME fd, until PRIME_FD_TO_HANDLE
+    /// without a payload asks for it.
+    prime_import: Option<u32>,
 }
 
 enum Handle {
@@ -275,6 +421,7 @@ enum Handle {
 }
 
 /// How long V3D took for one half of a job.
+#[derive(Default)]
 struct Waited {
     time: Duration,
     /// Wakeups by the interrupt and by the fallback timer, and events
@@ -487,7 +634,8 @@ impl Gpu {
 
     /// vc4_flush_caches(), the bin job on thread 0 and, once it flushed
     /// (FLDONE), the render job on thread 1 (FRDONE). Err after a timeout.
-    fn run(&mut self, job: u64, bcl: (u32, u32), rcl: (u32, u32)) -> std::result::Result<JobTimes, String> {
+    /// A job without a bin list (Mesa's blits) runs the render list only.
+    fn run(&mut self, job: u64, bcl: Option<(u32, u32)>, rcl: (u32, u32)) -> std::result::Result<JobTimes, String> {
         let clock = self.clock();
         self.v3d.write(V3D_L2CACTL, V3D_L2CACTL_L2CCLR);
         self.v3d.write(V3D_SLCACTL, 0x0f0f_0f0f);
@@ -497,9 +645,14 @@ impl Gpu {
         self.ack();
         let before = errstat(self.v3d.read(V3D_ERRSTAT));
         let (bfc, rfc) = (self.v3d.read(V3D_BFC) & 0xff, self.v3d.read(V3D_RFC) & 0xff);
-        self.v3d.write(V3D_CT0CA, bcl.0);
-        self.v3d.write(V3D_CT0EA, bcl.0 + bcl.1);
-        let bin = self.wait(job, "bin", V3D_BFC, bfc, V3D_CT0CA)?;
+        let bin = match bcl {
+            Some((start, len)) => {
+                self.v3d.write(V3D_CT0CA, start);
+                self.v3d.write(V3D_CT0EA, start + len);
+                self.wait(job, "bin", V3D_BFC, bfc, V3D_CT0CA)?
+            }
+            None => Waited::default(),
+        };
         let after_bin = errstat(self.v3d.read(V3D_ERRSTAT));
         // vc4_flush_texture_caches() before the render job, as Linux's
         // vc4_submit_next_render_job(): L2 and the texture caches.
@@ -581,8 +734,13 @@ fn dump(id: usize, what: &str, p: &[u8]) {
     say(&format!("dump end client {id} {what}"));
 }
 
+/// Debug mode from the start (--debug, V3D21D_DEBUG): the file does not
+/// turn it off.
+static DEBUG_ALWAYS: AtomicBool = AtomicBool::new(false);
+
 /// The file whose presence turns debug logging on for clients that open
-/// /scheme/v3d from then on (a test row needs no new service file).
+/// /scheme/v3d from then on (a test row needs no new service file); once
+/// it is removed, the next client that opens runs without.
 const DEBUG_FILE: &str = "/etc/v3d21d.debug";
 
 fn debug(line: &str) {
@@ -688,7 +846,7 @@ impl V3d21 {
                     return Err(refuse(id, "CREATE_BO", format!("size {size}, flags {flags:#x}"), EINVAL));
                 }
                 let mem = alloc(size).map_err(|why| refuse(id, "CREATE_BO", why, ENOMEM))?;
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: None, vertex: None, code: 0, view: None })?;
+                let handle = self.insert(id, Bo { mem: Mem::Own(mem), size: size as u32, fragment: None, vertex: None, code: 0, view: None })?;
                 p[8..12].copy_from_slice(&handle.to_le_bytes());
                 Ok(0)
             }
@@ -724,7 +882,7 @@ impl V3d21 {
                 let mut view = alloc(at + size).map_err(|why| refuse(id, "CREATE_SHADER_BO", why, ENOMEM))?;
                 view[at..at + size].copy_from_slice(code);
                 let info = fragment.as_ref().or(vertex.as_ref()).map(|i| (i.instructions, i.uniforms)).unwrap_or_default();
-                let handle = self.insert(id, Bo { mem, size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied(), code: at, view: Some(view) })?;
+                let handle = self.insert(id, Bo { mem: Mem::Own(mem), size: size as u32, fragment: fragment.as_ref().ok().copied(), vertex: vertex.as_ref().ok().copied(), code: at, view: Some(view) })?;
                 debug(&format!(
                     "client {id}: shader BO {handle}: {} instructions, {} uniform(s), fragment shader {}, vertex shader {}",
                     info.0,
@@ -786,12 +944,20 @@ impl V3d21 {
                 need(id, "GET_CAP", p, 16)?;
                 self.client(id)?;
                 let value = match u64_at(p, 0) {
-                    // No PRIME and no sync objects: Mesa waits by seqno.
+                    // PRIME: import of vc4d's buffers, no export.
+                    uapi::CAP_PRIME => uapi::PRIME_CAP_IMPORT,
+                    // No sync objects: Mesa waits by seqno.
                     1..=uapi::CAP_SYNCOBJ_TIMELINE => 0u64,
                     n => return Err(refuse(id, "GET_CAP", format!("capability {n:#x}"), EINVAL)),
                 };
                 p[8..16].copy_from_slice(&value.to_le_bytes());
                 Ok(0)
+            }
+            // After an fd-passing call (on_sendfd): the handle of the BO it
+            // imported.
+            uapi::PRIME_FD_TO_HANDLE if p.is_empty() => {
+                let client = self.client(id)?;
+                client.prime_import.take().map(|h| h as usize).ok_or_else(|| refuse(id, "PRIME_FD_TO_HANDLE", "no fd imported", ENOENT))
             }
             _ => Err(refuse(id, "ioctl", format!("function {func:#x}"), ENOSYS)),
         }
@@ -918,23 +1084,46 @@ impl V3d21 {
                 }
             }
         }
-        let job = cl::BinJob { bcl: &s.bin_cl, recs: &[], gl_recs: &recs, bos: &bos, width, height };
-        let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, BIN_OVERFLOW);
         let mem = |len: u32| alloc(len as usize).map_err(|why| refuse(id, what, why, ENOMEM));
-        let (tile_state, tile_alloc, mut rec_mem, mut unif_mem) = (mem(state_len)?, mem(alloc_len)?, mem(recs_len)?, mem(unif_len)?);
         let bus = |dma: &Dma<[u8]>| RAM_BUS | dma.physical() as u32;
-        let layout = cl::Layout {
-            tile_state: bus(&tile_state),
-            tile_alloc: bus(&tile_alloc),
-            tile_alloc_size: alloc_len,
-            recs: bus(&rec_mem),
-            uniforms: bus(&unif_mem),
-        };
-        let v = cl::validate(&job, &layout).map_err(bad)?;
-        rec_mem[..v.recs.len()].copy_from_slice(&v.recs);
-        for (i, u) in v.uniforms.iter().enumerate() {
-            unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
+        // No bin list (vc4_get_rcl() with has_bin false): loads and stores
+        // only, as Mesa's blit for glReadPixels of a linear render target
+        // into a tiled buffer (Pi test 1000). Then there is nothing to shade.
+        let has_bin = !s.bin_cl.is_empty();
+        if !has_bin && (s.shader_rec_count != 0 || !s.shader_rec.is_empty() || !s.uniforms.is_empty()) {
+            return Err(bad(format!(
+                "no bin list, but {} shader record(s), {} record bytes, {} uniform bytes",
+                s.shader_rec_count,
+                s.shader_rec.len(),
+                s.uniforms.len()
+            )));
         }
+        // The daemon's memory for the bin job, kept until the job ran.
+        let mut keep: Vec<Dma<[u8]>> = Vec::new();
+        let (bin, tile_alloc_bus) = if has_bin {
+            let job = cl::BinJob { bcl: &s.bin_cl, recs: &[], gl_recs: &recs, bos: &bos, width, height };
+            let (state_len, alloc_len, recs_len, unif_len) = cl::sizes(&job, BIN_OVERFLOW);
+            let (tile_state, tile_alloc, mut rec_mem, mut unif_mem) = (mem(state_len)?, mem(alloc_len)?, mem(recs_len)?, mem(unif_len)?);
+            let layout = cl::Layout {
+                tile_state: bus(&tile_state),
+                tile_alloc: bus(&tile_alloc),
+                tile_alloc_size: alloc_len,
+                recs: bus(&rec_mem),
+                uniforms: bus(&unif_mem),
+            };
+            let v = cl::validate(&job, &layout).map_err(bad)?;
+            rec_mem[..v.recs.len()].copy_from_slice(&v.recs);
+            for (i, u) in v.uniforms.iter().enumerate() {
+                unif_mem[i * 4..i * 4 + 4].copy_from_slice(&u.to_le_bytes());
+            }
+            let mut bcl_mem = mem(v.bcl.len() as u32)?;
+            bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
+            let bin = Some((bus(&bcl_mem), v.bcl.len() as u32, v.primitives));
+            keep.extend([tile_state, tile_alloc, rec_mem, unif_mem, bcl_mem]);
+            (bin, Some(layout.tile_alloc))
+        } else {
+            (None, None)
+        };
         let fixed = s.flags & uapi::SUBMIT_FIXED_RCL_ORDER != 0;
         let rcl = cl::rcl(&cl::RenderSetup {
             width,
@@ -944,13 +1133,12 @@ impl V3d21 {
             zs_read: loadstore[1],
             zs_write: loadstore[2],
             clear: (s.flags & uapi::SUBMIT_USE_CLEAR_COLOR != 0).then_some((s.clear_color, s.clear_z, s.clear_s)),
-            tile_alloc: Some(layout.tile_alloc),
+            tile_alloc: tile_alloc_bus,
             decreasing_x: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_X == 0,
             decreasing_y: fixed && s.flags & uapi::SUBMIT_RCL_ORDER_INCREASING_Y == 0,
             tiles: Some([x0, y0, x1, y1]),
         });
-        let (mut bcl_mem, mut rcl_mem) = (mem(v.bcl.len() as u32)?, mem(rcl.len() as u32)?);
-        bcl_mem[..v.bcl.len()].copy_from_slice(&v.bcl);
+        let mut rcl_mem = mem(rcl.len() as u32)?;
         rcl_mem[..rcl.len()].copy_from_slice(&rcl);
 
         *seqno += 1;
@@ -959,16 +1147,24 @@ impl V3d21 {
             "client {id}: job {n}: {width}x{height}, {} BOs, bin list {} -> {} bytes, {} GL record(s), {} primitive(s)",
             own.len(),
             s.bin_cl.len(),
-            v.bcl.len(),
+            bin.map_or(0, |b| b.1),
             recs.len(),
-            v.primitives
+            bin.map_or(0, |b| b.2)
         ));
         match gpu {
             None => {
                 debug(&format!("job {n}: checked, not run (no V3D)"));
                 stats(id, |st| st.checked += 1);
             }
-            Some(g) => match g.run(n, (bus(&bcl_mem), v.bcl.len() as u32), (bus(&rcl_mem), rcl.len() as u32)) {
+            Some(g) => match {
+                // Imported BOs are cached memory: V3D sees what the CPU
+                // wrote, and the CPU then reads what V3D wrote.
+                let imported: Vec<(usize, usize)> = own.iter().filter_map(|b| b.imported()).collect();
+                imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
+                let ran = g.run(n, bin.map(|b| (b.0, b.1)), (bus(&rcl_mem), rcl.len() as u32));
+                imported.iter().for_each(|&(addr, bytes)| clean_invalidate(addr, bytes));
+                ran
+            } {
                 Ok(times) => stats(id, |st| {
                     if st.jobs.len() < STATS_JOBS {
                         st.jobs.push(times);
@@ -986,6 +1182,34 @@ impl V3d21 {
         }
         p[uapi::SUBMIT_CL_SEQNO_AT..uapi::SUBMIT_CL_SEQNO_AT + 8].copy_from_slice(&n.to_le_bytes());
         Ok(0)
+    }
+
+    /// A client sent a PRIME fd of another driver (relibc's
+    /// PRIME_FD_TO_HANDLE when the fd is not v3d21d's): if it is a vc4d
+    /// buffer (check_prime_fd) in contiguous memory (import), it becomes a
+    /// BO and the answer is its handle; anything else answers EINVAL. The
+    /// fd is taken in any case, so a refused import leaves nothing behind.
+    fn on_sendfd(&mut self, socket: &Socket, req: &redox_scheme::SendFdRequest) -> Result<usize> {
+        let id = req.id();
+        if req.num_fds() != 1 {
+            return Err(refuse(id, "PRIME import", format!("{} fds", req.num_fds()), EINVAL));
+        }
+        let mut fds = [usize::MAX];
+        req.obtain_fd(socket, syscall::flag::FobtainFdFlags::empty(), &mut fds).map_err(|err| refuse(id, "PRIME import", format!("obtaining the fd: {err}"), err.errno))?;
+        let file = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(fds[0] as i32) };
+        self.client(id)?;
+        // Rare and the reason matters: logged also without debug mode.
+        let refused = |why: String| {
+            say(&format!("client {id}: PRIME import refused: {why}"));
+            refuse(id, "PRIME import", why, EINVAL)
+        };
+        check_prime_fd(&file).map_err(refused)?;
+        let imported = import(file).map_err(refused)?;
+        let (bytes, physical) = (imported.bytes, imported.physical);
+        let handle = self.insert(id, Bo { mem: Mem::Imported(imported), size: bytes as u32, fragment: None, vertex: None, code: 0, view: None })?;
+        say(&format!("client {id}: PRIME import: BO {handle}, {bytes} bytes at {physical:#x}"));
+        self.client(id)?.prime_import = Some(handle);
+        Ok(handle as usize)
     }
 
     fn release(&mut self, id: usize) {
@@ -1009,11 +1233,13 @@ impl SchemeSync for V3d21 {
         if ctx.uid != 0 || !path.trim_matches('/').is_empty() {
             return Err(Error::new(EACCES));
         }
-        if !DEBUG.load(Ordering::Relaxed) && fs::metadata(DEBUG_FILE).is_ok() {
-            DEBUG.store(true, Ordering::Relaxed);
-            say(&format!("{DEBUG_FILE} found: debug logging from now on"));
+        // Looked at on every open, so removing the file ends debug mode
+        // for the next client (redox-rpi#1113, Test 995).
+        let wanted = DEBUG_ALWAYS.load(Ordering::Relaxed) || fs::metadata(DEBUG_FILE).is_ok();
+        if wanted != DEBUG.swap(wanted, Ordering::Relaxed) {
+            say(&format!("{DEBUG_FILE} {}: debug logging {}", if wanted { "found" } else { "gone" }, if wanted { "on" } else { "off" }));
         }
-        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1, shaders: 0 }));
+        let number = self.handles.insert(Handle::Client(Client { bos: BTreeMap::new(), next: 1, shaders: 0, prime_import: None }));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
     }
 
@@ -1035,7 +1261,7 @@ impl SchemeSync for V3d21 {
             return Err(refuse(id, "fmap", format!("shader BO {handle} for writing"), EACCES));
         }
         let at = (offset & ((1 << MAP_ID_SHIFT) - 1)) as usize;
-        let mem = bo.view.as_ref().unwrap_or(&bo.mem);
+        let mem: &[u8] = match &bo.view { Some(v) => v, None => &bo.mem };
         if at % PAGE != 0 || size == 0 || at.checked_add(size).is_none_or(|end| end > mem.len()) {
             return Err(refuse(id, "fmap", format!("bytes {at}+{size} of BO {handle} ({} bytes)", mem.len()), EINVAL));
         }
@@ -1077,6 +1303,7 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
     common::init();
     if std::env::args().any(|a| a == "--debug") || std::env::var_os("V3D21D_DEBUG").is_some() {
         DEBUG.store(true, Ordering::Relaxed);
+        DEBUG_ALWAYS.store(true, Ordering::Relaxed);
     }
     let dtb = fs::read("/scheme/kernel.dtb").unwrap_or_default();
     let bcm2837 = fdt::Fdt::new(&dtb).ok().is_some_and(|f| f.root().compatible().all().any(|c| c == "brcm,bcm2837"));
@@ -1153,6 +1380,10 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
             RequestKind::OnClose { id } => {
                 scheme.release(id);
                 continue;
+            }
+            RequestKind::SendFd(req) => {
+                let result = scheme.on_sendfd(&socket, &req);
+                Response::new(result, req)
             }
             _ => continue,
         };
