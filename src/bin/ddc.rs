@@ -35,6 +35,16 @@ fn describe(vcp: &ddcci::Vcp) -> String {
     format!("VCP {:#04x}{name}: {value}, max {}", vcp.code, vcp.max)
 }
 
+/// Whether a live driver serves /scheme/ddc. The name stays in /scheme after
+/// its ddcd ended (opens then fail with ENODEV), so ask the scheme: a path
+/// below it is refused with EACCES before any bus access (ddcbus/scheme.rs).
+fn ddc_alive() -> bool {
+    match std::fs::File::open("/scheme/ddc/probe") {
+        Ok(_) => true,
+        Err(err) => !matches!(err.raw_os_error(), Some(2 | 19)) // ENOENT, ENODEV
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!("usage: ddc detect | get <code> | set <code> <value> | caps");
     eprintln!("codes: brightness contrast input volume power version, or 0x-hex / decimal");
@@ -51,6 +61,12 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     if !known {
         return Err(String::new());
+    }
+    if !ddc_alive() {
+        return Err("/scheme/ddc is not there, so ddcd does not run (and vc4d is not the display \
+                    driver). Start it as root with `ddcd --background`, or reboot: its service \
+                    starts it at boot"
+            .into());
     }
     let mut mon = Monitor::open()?;
     match args {

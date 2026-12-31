@@ -24,9 +24,11 @@
 // meets the firmware's fails as a missing acknowledge or a timeout. vc4d
 // opens its bus at the start and does not retry (start).
 //
-// VC4D_DDCCI=off leaves the scheme out. On the BCM2711 the bus is only
-// opened when the EDID is read (VC4D_EDID=on or /etc/vc4d-edid-on), since
-// that takes it from the firmware's auto-i2c engine.
+// VC4D_DDCCI=off leaves the scheme out. On the BCM2711 vc4d opens the bus
+// at the start only when it reads the EDID (VC4D_EDID=on or
+// /etc/vc4d-edid-on), since that takes it from the firmware's auto-i2c
+// engine; without the EDID read it serves the scheme like ddcd, opening the
+// bus at the first use (start_lazy, redox-rpi#1648).
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -63,6 +65,14 @@ impl Options {
     /// vc4d's: no retries.
     pub const fn once() -> Options {
         Options { retries: 0, pause: Duration::ZERO }
+    }
+
+    /// On a bus the firmware also uses (it reads the EDID on a hot plug):
+    /// a transfer that meets the firmware's fails as a missing acknowledge
+    /// or a timeout, so try it twice more after a short pause (ddcd, and
+    /// vc4d on the BCM2711 without its own EDID read).
+    pub const fn shared() -> Options {
+        Options { retries: 2, pause: Duration::from_millis(30) }
     }
 }
 
@@ -211,6 +221,26 @@ fn pause(time: Duration) {
 pub fn start(bus: Bus) {
     let spawned = thread::Builder::new().name("ddc".into()).spawn(move || {
         if let Err(err) = serve(Some(bus), None, Options::once()) {
+            log!("ddc: {err}, /scheme/ddc gone");
+        }
+    });
+    if let Err(err) = spawned {
+        log!("ddc: no thread: {err}");
+    }
+}
+
+/// Serves /scheme/ddc on a thread of its own and opens the bus at the
+/// first open, with retries (Options::shared): vc4d on the BCM2711 when it
+/// does not read the EDID, so the bus stays with the firmware's auto-i2c
+/// engine until a client such as `ddc` uses it (redox-rpi#1648).
+pub fn start_lazy(vc5: bool) {
+    let opener: Opener = Box::new(move || {
+        let dtb = std::fs::read("/scheme/kernel.dtb").unwrap_or_default();
+        let fdt = fdt::Fdt::new(&dtb).map_err(|err| format!("no devicetree: {err:?}"))?;
+        Bus::open(Some(&fdt), vc5)
+    });
+    let spawned = thread::Builder::new().name("ddc".into()).spawn(move || {
+        if let Err(err) = serve_lazy(opener, Options::shared()) {
             log!("ddc: {err}, /scheme/ddc gone");
         }
     });

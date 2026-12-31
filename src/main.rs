@@ -25,7 +25,9 @@
 // VC4D_EDID=off skips reading the monitor's EDID over DDC (ddcbus/), which
 // runs first, also without an HVS (QEMU with an i2c-ddc device).
 // VC4D_DDCCI=off leaves out /scheme/ddc, DDC/CI transfers to the monitor
-// at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913).
+// at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913); on the
+// BCM2711 without the EDID read it opens the bus at the first use
+// (redox-rpi#1648).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
 // without it vc4d only compares. On the Pi 4 and 400 the EDID read is
@@ -141,13 +143,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         vc4_ddcbus::open_bus(fdt.as_ref(), vc5)
     };
     let edid = bus.as_ref().and_then(vc4_ddcbus::log_edid);
-    // After the EDID read the bus belongs to /scheme/ddc (DDC/CI).
-    if let Some(bus) = bus {
-        if env::var("VC4D_DDCCI").is_ok_and(|v| v == "off") {
-            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
-        } else {
-            vc4_ddcbus::scheme::start(bus);
-        }
+    // After the EDID read the bus belongs to /scheme/ddc (DDC/CI). On the
+    // BCM2711 without the EDID read the scheme is still there, but opens
+    // the bus only at its first use, so `ddc` works without a flag
+    // (redox-rpi#1648).
+    let ddcci_off = env::var("VC4D_DDCCI").is_ok_and(|v| v == "off");
+    if ddcci_off {
+        println!("vc4d: ddc: off (VC4D_DDCCI=off)");
+    } else if let Some(bus) = bus {
+        vc4_ddcbus::scheme::start(bus);
+    } else if vc5 && !edid_on && !env::var("VC4D_EDID").is_ok_and(|v| v == "off") {
+        vc4_ddcbus::scheme::start_lazy(true);
     }
     let bus_addr = fdt
         .as_ref()
