@@ -111,7 +111,7 @@ fn map(phys: usize, size: usize, what: &str) -> Option<*mut u32> {
     match unsafe { common::physmap(base, len, common::Prot::RW, common::MemoryType::DeviceMemory) } {
         Ok(regs) => Some(unsafe { (regs as *mut u8).add(phys - base) } as *mut u32),
         Err(err) => {
-            println!("vc4d: mode5: 720p: failed to map {what} at {phys:#x}: {err:?}");
+            println!("vc4d: mode5: failed to map {what} at {phys:#x}: {err:?}");
             None
         }
     }
@@ -456,7 +456,7 @@ fn verify(hw: Hw, target: &Target, t: &Timing, base: &Base, what: &str) -> bool 
 /// tracks (the HSM clock, id 13, in Test 707) and is left alone. Returns
 /// None if a clock is too slow and cannot be raised, else the clocks set
 /// with their old rates, for the restore.
-fn clocks(tmds_hz: u64) -> Option<Vec<(u32, u32)>> {
+fn clocks(tmds_hz: u64, what: &str) -> Option<Vec<(u32, u32)>> {
     let need_hsm = (tmds_hz / 100 * 101) as u32;
     let need_bvb: u32 = if tmds_hz > 297_000_000 {
         300_000_000
@@ -468,7 +468,7 @@ fn clocks(tmds_hz: u64) -> Option<Vec<(u32, u32)>> {
     let fw = match Firmware::open() {
         Ok(fw) => fw,
         Err(err) => {
-            println!("vc4d: mode5: 720p: clocks not read ({err}), left as the firmware set them for its mode");
+            println!("vc4d: mode5: {what}: clocks not read ({err}), left as the firmware set them for its mode");
             return Some(Vec::new());
         }
     };
@@ -476,22 +476,22 @@ fn clocks(tmds_hz: u64) -> Option<Vec<(u32, u32)>> {
     let mut set = Vec::new();
     for (id, name, need) in [(CLOCK_HDMI, "hdmi (HSM)", need_hsm), (CLOCK_BVB, "bvb", need_bvb)] {
         match fw.clock_rate(id) {
-            Ok(0) => println!("vc4d: mode5: 720p: clock {name} (firmware id {id}) reported as 0 Hz: not tracked, left alone"),
+            Ok(0) => println!("vc4d: mode5: {what}: clock {name} (firmware id {id}) reported as 0 Hz: not tracked, left alone"),
             Ok(rate) if rate >= need => {
-                println!("vc4d: mode5: 720p: clock {name} (firmware id {id}) {rate} Hz, needs {need}: kept")
+                println!("vc4d: mode5: {what}: clock {name} (firmware id {id}) {rate} Hz, needs {need}: kept")
             }
             Ok(rate) => match fw.set_clock_rate(id, need) {
                 Ok(new) => {
-                    println!("vc4d: mode5: 720p: clock {name} (firmware id {id}) {rate} Hz, needs {need}: set, now {new}");
+                    println!("vc4d: mode5: {what}: clock {name} (firmware id {id}) {rate} Hz, needs {need}: set, now {new}");
                     ok &= new >= need;
                     set.push((id, rate));
                 }
                 Err(err) => {
-                    println!("vc4d: mode5: 720p: clock {name} {rate} Hz, needs {need}: setting failed: {err}");
+                    println!("vc4d: mode5: {what}: clock {name} {rate} Hz, needs {need}: setting failed: {err}");
                     ok = false;
                 }
             },
-            Err(err) => println!("vc4d: mode5: 720p: clock {name} (firmware id {id}) not read: {err}"),
+            Err(err) => println!("vc4d: mode5: {what}: clock {name} (firmware id {id}) not read: {err}"),
         }
     }
     ok.then_some(set)
@@ -511,21 +511,101 @@ fn restore_clocks(set: &[(u32, u32)]) {
 /// Step 4. `same` is the firmware's mode as vc4d computed it (step 2
 /// compared it equal). Returns true when the screen stays at 720p.
 pub fn switch(fdt: &Fdt, hvs: &Hvs, ch: usize, same: &Same, after: After) -> bool {
-    let fw_t = same.timing;
-    let t = P720;
+    switch_to(fdt, hvs, ch, &same.timing, &P720, "720p", after)
+}
+
+/// The opt-out of the native mode: VC4D_MODE=firmware or
+/// /etc/vc4d-mode-firmware keeps the firmware's mode (vc4d#66).
+pub fn native_wanted() -> bool {
+    !(std::env::var("VC4D_MODE").is_ok_and(|v| v == "firmware") || std::path::Path::new("/etc/vc4d-mode-firmware").exists())
+}
+
+/// The firmware's mode as HDMI0's timing registers hold it; the pixel
+/// clock from the HVS channel's frame rate (four counts a frame on the
+/// HVS5), else the encoder's.
+pub fn firmware_timing(fdt: &Fdt, hvs: &Hvs, ch: usize) -> Option<Timing> {
+    let b = Blocks::open(fdt)?;
+    let h = vc4_mode::HdmiTiming {
+        horza: b.hdmi.rd(0x0e4),
+        horzb: b.hdmi.rd(0x0e8),
+        verta0: b.hdmi.rd(0x0ec),
+        vertb0: b.hdmi.rd(0x0f0),
+        verta1: b.hdmi.rd(0x0f4),
+        vertb1: b.hdmi.rd(0x0f8),
+    };
+    let (hd_fps, hvs_fps) = measure(&b, hvs, ch);
+    let hz = if hvs_fps >= 4 * 20 { (hvs_fps + 2) / 4 } else { hd_fps };
+    if !(20..=250).contains(&hz) {
+        println!("vc4d: mode5: native: the firmware's frame rate not measured ({hvs_fps} HVS counts/s, {hd_fps} encoder frames/s)");
+        return None;
+    }
+    let mut t = vc4_mode::timing_from_hdmi_bcm2711(&h, 0);
+    t.pixel_khz = vc4_mode::pixel_khz_at(&t, hz);
+    Some(t)
+}
+
+/// The highest pixel clock vc4d drives on HDMI0: HDMI 1.4's 297 MHz
+/// (3840x2160 at 30 Hz). Above that needs scrambling (HDMI 2.0, SCDC),
+/// which vc4d does not set up.
+const NATIVE_MAX_KHZ: u32 = 297_000;
+
+/// vc4d#66: the monitor's preferred mode (the EDID's first detailed
+/// timing) instead of the firmware's, kept. Nothing changes when the
+/// firmware already shows that size at that rate. Returns true when the
+/// screen changed mode.
+pub fn native(fdt: &Fdt, hvs: &Hvs, ch: usize, edid: &vc4_edid::Edid) -> bool {
+    let Some(want) = edid.preferred().copied() else {
+        println!("vc4d: mode5: native: no preferred mode in the EDID, the firmware's mode stays");
+        return false;
+    };
+    let name = |t: &Timing| format!("{}x{}@{}", t.hactive, t.vactive, t.refresh_mhz().div_ceil(1000));
+    let Some(fw_t) = firmware_timing(fdt, hvs, ch) else {
+        println!("vc4d: mode5: native: the firmware's mode not read, it stays");
+        return false;
+    };
+    let same_rate = fw_t.refresh_mhz().abs_diff(want.refresh_mhz()) <= 1000;
+    if fw_t.hactive == want.hactive && fw_t.vactive == want.vactive && same_rate {
+        println!("vc4d: mode5: native: the firmware's {} is the monitor's preferred mode, kept", name(&fw_t));
+        return false;
+    }
+    if want.interlaced {
+        println!("vc4d: mode5: native: the preferred {} is interlaced, the firmware's {} stays", name(&want), name(&fw_t));
+        return false;
+    }
+    if want.pixel_khz > NATIVE_MAX_KHZ {
+        println!(
+            "vc4d: mode5: native: the preferred {} needs {} kHz, above {NATIVE_MAX_KHZ} (no HDMI 2.0 scrambling), the firmware's {} stays",
+            name(&want),
+            want.pixel_khz,
+            name(&fw_t)
+        );
+        return false;
+    }
+    println!("vc4d: mode5: native: the firmware shows {}, the monitor prefers {}", name(&fw_t), name(&want));
+    switch_to(fdt, hvs, ch, &fw_t, &want, "native", After::Keep)
+}
+
+/// From the firmware's mode `fw_t` to `t`; `what` names it in the log.
+/// Returns true when the screen stays at `t`.
+fn switch_to(fdt: &Fdt, hvs: &Hvs, ch: usize, fw_t: &Timing, t: &Timing, what: &str, after: After) -> bool {
+    let fw_t = *fw_t;
+    let t = *t;
     let tmds = u64::from(t.pixel_khz) * 1000;
     println!(
-        "vc4d: mode5: 720p: from the firmware's {}x{}@{} to 1280x720@60 on channel {ch} ({after:?})",
+        "vc4d: mode5: {what}: from the firmware's {}x{}@{} to {}x{}@{} on channel {ch} ({after:?})",
         fw_t.hactive,
         fw_t.vactive,
-        fw_t.refresh_mhz() / 1000
+        fw_t.refresh_mhz().div_ceil(1000),
+        t.hactive,
+        t.vactive,
+        t.refresh_mhz().div_ceil(1000)
     );
     let (Ok(pv), Ok(h)) = (vc4_mode::pv_bcm2711(&t), vc4_mode::hdmi_timing_bcm2711(&t)) else {
-        println!("vc4d: mode5: 720p: skipped, the mode does not fit the registers");
+        println!("vc4d: mode5: {what}: skipped, the mode does not fit the registers");
         return false;
     };
     let Some(b) = Blocks::open(fdt) else {
-        println!("vc4d: mode5: 720p: skipped, HDMI0 regions not mapped");
+        println!("vc4d: mode5: {what}: skipped, HDMI0 regions not mapped");
         return false;
     };
     let saved = save(&b, hvs, ch);
@@ -545,8 +625,8 @@ pub fn switch(fdt: &Fdt, hvs: &Hvs, ch: usize, same: &Same, after: After) -> boo
         );
     }
     println!("vc4d: mode5: phy({}): {phy_same} of {} registers equal the firmware's", fw_t.vactive, ours.len());
-    let Some(raised) = clocks(tmds) else {
-        println!("vc4d: mode5: 720p: skipped, the HDMI clocks are too slow");
+    let Some(raised) = clocks(tmds, what) else {
+        println!("vc4d: mode5: {what}: skipped, the HDMI clocks are too slow");
         return false;
     };
     let (hd_fps, hvs_fps) = measure(&b, hvs, ch);
@@ -585,10 +665,10 @@ pub fn switch(fdt: &Fdt, hvs: &Hvs, ch: usize, same: &Same, after: After) -> boo
     };
     hvs.write_dlist(SWITCH_LIST, &list);
     let target = Target::Mode { t: &t, pv, hdmi: vc4_mode::hdmi_bcm2711_regs(&h), phy: vc4_mode::phy5(tmds) };
-    println!("vc4d: mode5: 720p: switching (screen blank for a moment)");
+    println!("vc4d: mode5: {what}: switching (screen blank for a moment)");
     apply(&b, hvs, ch, &target, &fw_t);
     let hw = Hw { b: &b, hvs, ch, fdt };
-    let good = verify(hw, &target, &t, &base, "720p");
+    let good = verify(hw, &target, &t, &base, what);
     let restore = |why: &str| {
         println!("vc4d: mode5: restore: {why}, back to the firmware's mode");
         let fw = Target::Firmware(&saved);
@@ -597,16 +677,16 @@ pub fn switch(fdt: &Fdt, hvs: &Hvs, ch: usize, same: &Same, after: After) -> boo
         verify(hw, &fw, &fw_t, &base, "restore")
     };
     if !good {
-        restore("720p failed its checks");
+        restore(&format!("{what} failed its checks"));
         return false;
     }
     match after {
         After::Keep => {
-            println!("vc4d: mode5: 720p: kept (keep), the desktop starts at 1280x720");
+            println!("vc4d: mode5: {what}: kept, the desktop starts at {}x{}", t.hactive, t.vactive);
             true
         }
         After::Restore(secs) => {
-            println!("vc4d: mode5: 720p: holding for {secs} s");
+            println!("vc4d: mode5: {what}: holding for {secs} s");
             thread::sleep(Duration::from_secs(secs));
             restore(&format!("{secs} s are over"));
             false

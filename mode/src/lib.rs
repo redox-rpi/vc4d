@@ -189,6 +189,31 @@ pub fn hdmi_timing_bcm2711(t: &Timing) -> Result<HdmiTiming, Error> {
     Ok(HdmiTiming { horza, horzb, verta0: verta, vertb0: vertb, verta1: verta, vertb1: vertb })
 }
 
+/// The mode the HDMI0 timing registers hold, the inverse of
+/// `hdmi_timing_bcm2711` (field 0: VERTA0/VERTB0). The registers hold no
+/// pixel clock; the caller gives it (vc4d measures the frame rate).
+pub fn timing_from_hdmi_bcm2711(h: &HdmiTiming, pixel_khz: u32) -> Timing {
+    Timing {
+        pixel_khz,
+        hactive: h.horza & 0x1fff,
+        hfp: h.horza >> 16,
+        hsync: h.horzb & 0xffff,
+        hbp: h.horzb >> 16,
+        vactive: h.verta0 & 0x1fff,
+        vfp: (h.verta0 >> 16) & 0xff,
+        vsync: h.verta0 >> 24,
+        vbp: h.vertb0 & 0xffff,
+        hsync_positive: h.horza & 1 << 15 != 0,
+        vsync_positive: h.horza & 1 << 14 != 0,
+        interlaced: false,
+    }
+}
+
+/// The pixel clock in kHz for `t`'s totals at `hz` frames a second.
+pub fn pixel_khz_at(t: &Timing, hz: u32) -> u32 {
+    (u64::from(t.htotal()) * u64::from(t.vtotal()) * u64::from(hz) / 1000) as u32
+}
+
 /// The BCM2711 HDMI0 timing registers: (offset, name, value).
 pub fn hdmi_bcm2711_regs(h: &HdmiTiming) -> [(usize, &'static str, u32); 6] {
     [
@@ -609,6 +634,20 @@ mod tests {
 
     /// What the firmware left in the BCM2711's pixel valve 2 and HDMI0
     /// core at 1080p60 (pi-tests Test 701).
+    #[test]
+    fn bcm2711_hdmi_timing_read_back() {
+        let p720 = Timing {
+            pixel_khz: 74_250, hactive: 1280, hfp: 110, hsync: 40, hbp: 220,
+            vactive: 720, vfp: 5, vsync: 5, vbp: 20,
+            hsync_positive: true, vsync_positive: true, interlaced: false,
+        };
+        for t in [P1080, p720] {
+            let h = hdmi_timing_bcm2711(&t).unwrap();
+            assert_eq!(timing_from_hdmi_bcm2711(&h, t.pixel_khz), t);
+            assert_eq!(pixel_khz_at(&t, 60), t.pixel_khz);
+        }
+    }
+
     #[test]
     fn bcm2711_equals_firmware_1080p() {
         let pv = pv_bcm2711(&P1080).unwrap();

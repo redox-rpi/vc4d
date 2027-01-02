@@ -25,10 +25,10 @@
 // opens its bus at the start and does not retry (start).
 //
 // VC4D_DDCCI=off leaves the scheme out. On the BCM2711 vc4d opens the bus
-// at the start only when it reads the EDID (VC4D_EDID=on or
-// /etc/vc4d-edid-on), since that takes it from the firmware's auto-i2c
-// engine; without the EDID read it serves the scheme like ddcd, opening the
-// bus at the first use (start_lazy, redox-rpi#1648).
+// at the start for the EDID read, which takes it from the firmware's
+// auto-i2c engine; with VC4D_EDID=off or /etc/vc4d-edid-off it serves the
+// scheme like ddcd, opening the bus at the first use (start_lazy,
+// redox-rpi#1648).
 
 use std::collections::BTreeMap;
 use std::thread;
