@@ -30,6 +30,20 @@
 // to 31, which belong to the other thread. Fragment shaders may also load
 // the tile buffer colour (COLOR_LOAD) for blending.
 //
+// Branches (redox-rpi#1549) as Linux has them since 4.10: relative, not
+// from a register, aligned, inside the shader, never in another branch's
+// delay slots or within three instructions of a thread switch, and
+// writing no register. Every branch target and every instruction after a
+// branch's delay slots starts a block, which may be reached from several
+// places: there the uniforms address is unknown, so before the block reads
+// a uniform or a texture parameter it must reset the uniforms address with
+// `add unif_addr, <load immediate of the offset>, unif`, the offset being
+// that of the next uniform. The uniform the reset reads gets the address
+// of the shader's uniform stream at submit time (`unif_addrs`), and the
+// reset then points at the uniform after it. A backwards branch (a loop)
+// needs one such uniform at the end too. Known immediates of the registers
+// are tracked for this check and forgotten at every block start.
+//
 // Encoding (vc4_qpu_defines.h, VideoCore IV 3D Architecture Reference
 // Guide): one 64-bit instruction, bits 63:60 signal, 51:49 add condition,
 // 48:46 mul condition, 44 write swap, 43:38 add write address, 37:32 mul
@@ -47,12 +61,14 @@ pub const SIG_LOAD_TMU0: u64 = 10;
 pub const SIG_LOAD_TMU1: u64 = 11;
 pub const SIG_SMALL_IMM: u64 = 13;
 pub const SIG_LOAD_IMM: u64 = 14;
+pub const SIG_BRANCH: u64 = 15;
 
 // Write addresses (both register files; 0..31 are registers).
 const W_ACC0: u64 = 32; // r0..r3: 32..35
 const W_ACC3: u64 = 35;
 const W_ACC5: u64 = 37;
 const W_NOP: u64 = 39;
+pub const W_UNIFORMS_ADDRESS: u64 = 40;
 const W_TLB_STENCIL_SETUP: u64 = 43;
 const W_TLB_Z: u64 = 44;
 const W_TLB_COLOR_MS: u64 = 45;
@@ -95,6 +111,20 @@ pub enum Kind {
 
 /// The add op OR, the usual move.
 pub const A_OR: u64 = 21;
+pub const A_ADD: u64 = 12;
+const COND_ALWAYS: u64 = 1;
+const MUX_R3: u64 = 3;
+pub const MUX_B: u64 = 7;
+/// Write swap: the add unit writes file B, the mul unit file A.
+const WS: u64 = 1 << 44;
+/// The pack mode works on the mul unit's result (PACK then names a mul pack).
+const PM: u64 = 1 << 56;
+pub const BRANCH_REL: u64 = 1 << 51;
+const BRANCH_REG: u64 = 1 << 50;
+/// Uniforms address resets a shader may have.
+pub const MAX_UNIF_ADDRS: usize = 64;
+/// Known immediates: file A 0..31, file B 32..63, r0..r3 64..67.
+const LIVE_REGS: usize = 68;
 /// The input multiplexer for register file A.
 pub const MUX_A: u64 = 6;
 
@@ -128,11 +158,19 @@ pub struct ShaderInfo {
     /// stream names one texture BO for each, before the uniforms.
     pub textures: u8,
     pub samples: [TexSample; MAX_SAMPLES],
+    /// Uniforms (indices) that get the address of the shader's uniform
+    /// stream at submit time, one per uniforms address reset (Linux's
+    /// uniform_addr_offsets).
+    pub unif_addrs: u8,
+    pub unif_addr: [u16; MAX_UNIF_ADDRS],
 }
 
 impl ShaderInfo {
     pub fn samples(&self) -> &[TexSample] {
         &self.samples[..self.textures as usize]
+    }
+    pub fn unif_addr(&self) -> &[u16] {
+        &self.unif_addr[..self.unif_addrs as usize]
     }
 }
 
@@ -186,10 +224,43 @@ pub fn validate_kind(code: &[u8], kind: Kind) -> Result<ShaderInfo, String> {
     let mut textures = 0usize;
     let mut last_switch: Option<usize> = None;
     let mut upper_registers = false;
+    let inst_at = |i: usize| u64::from_le_bytes(code[i * 8..i * 8 + 8].try_into().unwrap());
+    let targets = branch_targets(count, &inst_at)?;
+    let mut live = [u32::MAX; LIVE_REGS];
+    let mut needs_unif_addr = false;
+    let mut loop_unif_addr = false;
+    let mut unif_addr = [0u16; MAX_UNIF_ADDRS];
+    let mut unif_addrs = 0usize;
     for i in 0..count {
-        let inst = u64::from_le_bytes(code[i * 8..i * 8 + 8].try_into().unwrap());
+        let inst = inst_at(i);
         let sig = field(inst, 60, 4);
         let at = |what: String| format!("instruction {i} ({inst:#018x}): {what}");
+        // vc4_handle_branch_target(): a block that may have several
+        // predecessors.
+        if targets[i] {
+            if tmu_writes != [0, 0] {
+                return Err(at("a branch target in the middle of a texture setup".into()));
+            }
+            live = [u32::MAX; LIVE_REGS];
+            needs_unif_addr = true;
+        }
+        // The accumulators belong to the other thread after a switch.
+        if last_switch.is_some_and(|l| i == l + 3) {
+            live[64..].fill(u32::MAX);
+        }
+        if sig == SIG_BRANCH {
+            // check_branch(): the checks of the target are in branch_targets().
+            if field(inst, 38, 6) != W_NOP || field(inst, 32, 6) != W_NOP {
+                return Err(at("a branch writes a register".into()));
+            }
+            if last_switch.is_some_and(|l| i < l + 3) {
+                return Err(at("a branch within three instructions of a thread switch".into()));
+            }
+            if (inst as u32 as i32) < 0 {
+                loop_unif_addr = true;
+            }
+            continue;
+        }
         match sig {
             SIG_NONE | SIG_WAIT_FOR_SCOREBOARD | SIG_SCOREBOARD_UNLOCK | SIG_SMALL_IMM | SIG_LOAD_IMM | SIG_LOAD_TMU0 | SIG_LOAD_TMU1 => {}
             SIG_COLOR_LOAD if kind == Kind::Fragment => {}
@@ -208,7 +279,7 @@ pub fn validate_kind(code: &[u8], kind: Kind) -> Result<ShaderInfo, String> {
                 }
                 end = Some(i);
             }
-            _ => return Err(at(format!("signal {sig} is not allowed (branches, coverage and alpha mask loads, breakpoints)"))),
+            _ => return Err(at(format!("signal {sig} is not allowed (coverage and alpha mask loads, breakpoints)"))),
         }
         let (waddr_add, waddr_mul) = (field(inst, 38, 6), field(inst, 32, 6));
         let is_tmu = |w: u64| (W_TMU0_S..=W_TMU1_B).contains(&w);
@@ -220,7 +291,29 @@ pub fn validate_kind(code: &[u8], kind: Kind) -> Result<ShaderInfo, String> {
         // immediate reads nothing.
         let reads_uniform = sig != SIG_LOAD_IMM && (raddr_a == R_UNIF || (sig != SIG_SMALL_IMM && raddr_b == R_UNIF));
         for (unit, waddr) in [("add", waddr_add), ("mul", waddr_mul)] {
-            if is_tmu(waddr) {
+            let is_mul = unit == "mul";
+            let is_b = is_mul ^ (inst & WS != 0);
+            // check_reg_write(): what a register holds after a load immediate.
+            if let Some(lri) = live_reg(waddr, is_b) {
+                let cond = if is_mul { field(inst, 46, 3) } else { field(inst, 49, 3) };
+                live[lri] = if sig == SIG_LOAD_IMM && field(inst, 52, 4) == 0 && cond == COND_ALWAYS { inst as u32 } else { u32::MAX };
+            }
+            if waddr == W_UNIFORMS_ADDRESS {
+                if is_b {
+                    return Err(at("a relative uniforms address change is not supported".into()));
+                }
+                unif_address_write(inst, sig, is_mul, &live, uniforms).map_err(at)?;
+                if unif_addrs == MAX_UNIF_ADDRS {
+                    return Err(at(format!("more than {MAX_UNIF_ADDRS} uniforms address resets")));
+                }
+                unif_addr[unif_addrs] = uniforms as u16;
+                unif_addrs += 1;
+                needs_unif_addr = false;
+                loop_unif_addr = false;
+            } else if is_tmu(waddr) {
+                if needs_unif_addr {
+                    return Err(at("a texture parameter while the uniforms address is unknown (after a branch)".into()));
+                }
                 // check_tmu_write(): each write takes the next uniform as a
                 // parameter, so the instruction may not read one itself.
                 let tmu = usize::from(waddr >= W_TMU1_S);
@@ -261,6 +354,9 @@ pub fn validate_kind(code: &[u8], kind: Kind) -> Result<ShaderInfo, String> {
         }
         // One uniform per instruction, even when both files name it.
         if reads_uniform {
+            if needs_unif_addr {
+                return Err(at("a uniform read while the uniforms address is unknown (after a branch)".into()));
+            }
             uniforms += 1;
         }
         if (16..32).contains(&raddr_a) || (sig != SIG_SMALL_IMM && (16..32).contains(&raddr_b)) {
@@ -273,17 +369,134 @@ pub fn validate_kind(code: &[u8], kind: Kind) -> Result<ShaderInfo, String> {
     if tmu_writes != [0, 0] {
         return Err("texture parameters without their submit (a write to S)".into());
     }
+    // A loop may branch back to a uniforms address reset: the stream needs
+    // the address at its end too.
+    if loop_unif_addr {
+        if unif_addrs == MAX_UNIF_ADDRS {
+            return Err(format!("more than {MAX_UNIF_ADDRS} uniforms address resets"));
+        }
+        unif_addr[unif_addrs] = uniforms as u16;
+        unif_addrs += 1;
+        uniforms += 1;
+    }
     let threaded = last_switch.is_some();
     if threaded && upper_registers {
         return Err("threaded, but reads registers 16 to 31, which belong to the other thread".into());
     }
     match end {
-        Some(e) if e + 3 == count => Ok(ShaderInfo { uniforms, instructions: count as u32, kind, threaded, textures: textures as u8, samples }),
+        Some(e) if e + 3 == count => Ok(ShaderInfo {
+            uniforms,
+            instructions: count as u32,
+            kind,
+            threaded,
+            textures: textures as u8,
+            samples,
+            unif_addrs: unif_addrs as u8,
+            unif_addr,
+        }),
         Some(e) => Err(format!(
             "the program end is instruction {e}; it must be followed by exactly its two delay slots ({count} instructions)"
         )),
         None => Err("no program end".into()),
     }
+}
+
+/// The known-immediate slot of a written register (waddr_to_live_reg_index).
+fn live_reg(waddr: u64, is_b: bool) -> Option<usize> {
+    match waddr {
+        0..=31 => Some(waddr as usize + if is_b { 32 } else { 0 }),
+        W_ACC0..=W_ACC3 => Some(64 + (waddr - W_ACC0) as usize),
+        _ => None,
+    }
+}
+
+/// vc4_validate_branches(): the blocks of a shader. Every branch is
+/// relative, not from a register, aligned, outside other branches' delay
+/// slots, and both its target and the instruction after its delay slots
+/// lie before the program end's delay slots end. Returns which
+/// instructions start a block.
+fn branch_targets(count: usize, inst_at: &dyn Fn(usize) -> u64) -> Result<Vec<bool>, String> {
+    let mut targets = vec![false; count];
+    let mut max_ip = count;
+    let mut last_branch: Option<usize> = None;
+    let mut furthest = 0;
+    let mut i = 0;
+    while i < max_ip {
+        let inst = inst_at(i);
+        let sig = field(inst, 60, 4);
+        if sig == SIG_PROG_END {
+            max_ip = max_ip.min(i + 3);
+        }
+        if sig == SIG_BRANCH {
+            let at = |what: &str| format!("instruction {i} ({inst:#018x}): {what}");
+            if last_branch.is_some_and(|l| i < l + 4) {
+                return Err(at("a branch in the delay slots of another"));
+            }
+            last_branch = Some(i);
+            if inst & BRANCH_REG != 0 {
+                return Err(at("a branch to a register is not supported"));
+            }
+            if inst & BRANCH_REL == 0 {
+                return Err(at("only relative branches are supported"));
+            }
+            let imm = inst as u32 as i32;
+            if imm % 8 != 0 {
+                return Err(at("the branch target is not aligned to an instruction"));
+            }
+            let after = i + 4;
+            let target = after as i64 + i64::from(imm >> 3);
+            if target < 0 || target as usize >= max_ip.min(count) {
+                return Err(at(&format!("the branch target {target} lies outside the shader")));
+            }
+            if after >= max_ip.min(count) {
+                return Err(at("the branch's delay slots run past the shader end"));
+            }
+            targets[target as usize] = true;
+            targets[after] = true;
+            furthest = furthest.max(after);
+        }
+        i += 1;
+    }
+    // Linux checks against the program end found while scanning.
+    if furthest > 0 && furthest + 3 > max_ip {
+        return Err(format!("a branch continues at instruction {furthest}, after the program end"));
+    }
+    Ok(targets)
+}
+
+/// validate_uniform_address_write(): `add unif_addr, <imm>, unif`,
+/// unconditional, without pack, where the immediate is the byte offset of
+/// the uniform after the one this instruction reads (`uniforms` read so far).
+fn unif_address_write(inst: u64, sig: u64, is_mul: bool, live: &[u32; LIVE_REGS], uniforms: u32) -> Result<(), String> {
+    if !matches!(sig, SIG_NONE | SIG_SCOREBOARD_UNLOCK | SIG_COLOR_LOAD | SIG_LOAD_TMU0 | SIG_LOAD_TMU1) {
+        return Err("a uniforms address reset must be plain arithmetic".into());
+    }
+    if is_mul || field(inst, 24, 5) != A_ADD {
+        return Err("a uniforms address reset must be an add".into());
+    }
+    if field(inst, 49, 3) != COND_ALWAYS {
+        return Err("a uniforms address reset must be unconditional".into());
+    }
+    if field(inst, 52, 4) != 0 && inst & PM == 0 {
+        return Err("a uniforms address reset may not pack".into());
+    }
+    let (add_a, add_b) = (field(inst, 9, 3), field(inst, 6, 3));
+    let (raddr_a, raddr_b) = (field(inst, 18, 6), field(inst, 12, 6));
+    let lri = match add_a {
+        MUX_A => raddr_a as usize,
+        MUX_B if sig != SIG_SMALL_IMM => 32 + raddr_b as usize,
+        0..=MUX_R3 => 64 + add_a as usize,
+        _ => return Err("the first operand of a uniforms address reset must be a register with a known immediate".into()),
+    };
+    let expected = uniforms * 4 + 4;
+    if lri >= LIVE_REGS || live[lri] != expected {
+        let got = live.get(lri).copied().unwrap_or(u32::MAX);
+        return Err(format!("uniforms address reset by {got:#x} bytes, must be {expected}"));
+    }
+    if !((add_b == MUX_A && raddr_a == R_UNIF) || (add_b == MUX_B && raddr_b == R_UNIF)) {
+        return Err("the second operand of a uniforms address reset must be a uniform".into());
+    }
+    Ok(())
 }
 
 /// One instruction: add `or waddr, a, a` reading register file A at
@@ -319,6 +532,33 @@ pub const FLAT_COLOUR: [u64; 4] = [
 ];
 
 /// Load immediate: `imm` to `waddr` (register file B when `file_b`).
+/// A relative branch, always taken, to `offset` bytes after its delay
+/// slots; writes nothing.
+#[allow(dead_code)] // v3d21client and the tests
+pub const fn branch(offset: i32) -> u64 {
+    (SIG_BRANCH << 60) | (15 << 52) | BRANCH_REL | (W_NOP << 38) | (W_NOP << 32) | offset as u32 as u64
+}
+/// The uniforms address reset after a branch: `add unif_addr, ra<reg>, unif`,
+/// ra<reg> holding the byte offset of the uniform after the one it reads.
+#[allow(dead_code)] // v3d21client and the tests
+pub const fn unif_reset(reg: u64) -> u64 {
+    (SIG_NONE << 60) | (1 << 49) | (W_UNIFORMS_ADDRESS << 38) | (W_NOP << 32) | (A_ADD << 24) | (reg << 18) | (R_UNIF << 12) | (MUX_A << 9) | (MUX_B << 6)
+}
+/// FLAT_COLOUR behind a branch: the block after it resets the uniforms
+/// address (uniform 0, the stream address at submit time) and then reads
+/// the colour (uniform 1), `gap` instructions after the reset.
+#[allow(dead_code)] // v3d21client and the tests
+pub fn branchy_colour(gap: usize) -> Vec<u64> {
+    // The nop: a register file entry written by one instruction reads as
+    // its old value in the next (Mesa's reads_too_soon_after_write()). A
+    // QPU keeps its registers between jobs, so without it only each QPU's
+    // first batch after power-up read a stale ra0 (Tests 1315 to 1317).
+    let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), nop(SIG_NONE), unif_reset(0)];
+    code.extend(std::iter::repeat_n(nop(SIG_NONE), gap.saturating_sub(1)));
+    code.push(nop(SIG_WAIT_FOR_SCOREBOARD));
+    code.extend([alu(SIG_PROG_END, W_TLB_COLOR_ALL, R_UNIF, MUX_A), nop(SIG_NONE), nop(SIG_SCOREBOARD_UNLOCK)]);
+    code
+}
 pub const fn ldi(waddr: u64, file_b: bool, imm: u32) -> u64 {
     (SIG_LOAD_IMM << 60) | (1 << 49) | ((file_b as u64) << 44) | (waddr << 38) | (W_NOP << 32) | imm as u64
 }
@@ -392,7 +632,7 @@ mod tests {
 
     #[test]
     fn flat_colour_passes_with_one_uniform() {
-        assert_eq!(validate(&bytes(&FLAT_COLOUR)), Ok(ShaderInfo { uniforms: 1, instructions: 4, kind: Kind::Fragment, threaded: false, textures: 0, samples: [TexSample { params: [NO_PARAM; 4] }; MAX_SAMPLES] }));
+        assert_eq!(validate(&bytes(&FLAT_COLOUR)), Ok(ShaderInfo { uniforms: 1, instructions: 4, kind: Kind::Fragment, threaded: false, textures: 0, samples: [TexSample { params: [NO_PARAM; 4] }; MAX_SAMPLES], unif_addrs: 0, unif_addr: [0; MAX_UNIF_ADDRS] }));
     }
 
     #[test]
@@ -434,7 +674,7 @@ mod tests {
     #[test]
     fn pass_through_is_a_vertex_shader_only() {
         let code = bytes(&pass_through(7));
-        assert_eq!(validate_kind(&code, Kind::Vertex), Ok(ShaderInfo { uniforms: 0, instructions: 15, kind: Kind::Vertex, threaded: false, textures: 0, samples: [TexSample { params: [NO_PARAM; 4] }; MAX_SAMPLES] }));
+        assert_eq!(validate_kind(&code, Kind::Vertex), Ok(ShaderInfo { uniforms: 0, instructions: 15, kind: Kind::Vertex, threaded: false, textures: 0, samples: [TexSample { params: [NO_PARAM; 4] }; MAX_SAMPLES], unif_addrs: 0, unif_addr: [0; MAX_UNIF_ADDRS] }));
         // A fragment shader may not touch the VPM.
         assert!(validate(&code).is_err());
         // A vertex shader may not write the tile buffer.
@@ -566,5 +806,56 @@ mod tests {
         assert_eq!(vw >> 32, 0xe002_1c67);
         // "mov vpm, vpm": add or, waddr 48 on file A, raddr A 48.
         assert_eq!(alu(SIG_NONE, W_VPM, R_VPM, MUX_A) >> 32, 0x1002_0c27);
+    }
+
+    /// An if: a branch over nothing to the next block, which resets the
+    /// uniforms address and reads a uniform.
+    fn if_shader(reset_imm: u32, with_reset: bool) -> Vec<u64> {
+        let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE)];
+        if with_reset {
+            code.push(ldi(0, false, reset_imm));
+            code.push(unif_reset(0));
+        }
+        code.push(alu(SIG_NONE, W_ACC0, R_UNIF, MUX_A));
+        code.extend([nop(SIG_PROG_END), nop(SIG_NONE), nop(SIG_NONE)]);
+        code
+    }
+
+    #[test]
+    fn branches_as_linux() {
+        // The reset reads uniform 0 (it gets the stream address at submit)
+        // and points at uniform 1, 4 bytes on.
+        let info = validate(&bytes(&if_shader(4, true))).unwrap();
+        assert_eq!((info.uniforms, info.unif_addr()), (2, &[0u16][..]));
+        // A uniform after a branch without the reset, or a reset by the wrong offset.
+        assert!(validate(&bytes(&if_shader(4, false))).unwrap_err().contains("uniforms address is unknown"));
+        assert!(validate(&bytes(&if_shader(8, true))).unwrap_err().contains("must be 4"));
+        // A loop: back from instruction 6 to the reset block at 4 (6 + 4 - 6); the
+        // stream needs the address at its end too.
+        let mut code = vec![branch(0), nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE), ldi(0, false, 4), unif_reset(0)];
+        code.push(branch(-6 * 8));
+        code.extend([nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE)]);
+        code.extend([nop(SIG_PROG_END), nop(SIG_NONE), nop(SIG_NONE)]);
+        let info = validate(&bytes(&code)).unwrap();
+        assert_eq!((info.uniforms, info.unif_addr()), (2, &[0u16, 1][..]));
+        // Not relative, from a register, writing a register, in another
+        // branch's delay slots, outside the shader, unaligned.
+        let ok = if_shader(4, true);
+        let with = |i: usize, inst: u64| {
+            let mut c = ok.clone();
+            c[i] = inst;
+            validate(&bytes(&c))
+        };
+        assert!(with(0, branch(0) & !BRANCH_REL).unwrap_err().contains("relative"));
+        assert!(with(0, branch(0) | (1 << 50)).unwrap_err().contains("register"));
+        assert!(with(0, (branch(0) & !(63 << 38)) | (5 << 38)).unwrap_err().contains("writes a register"));
+        assert!(with(2, branch(0)).unwrap_err().contains("delay slots"));
+        assert!(with(0, branch(64 * 8)).unwrap_err().contains("outside"));
+        assert!(with(0, branch(4)).unwrap_err().contains("aligned"));
+        // A branch whose next block starts after the program end.
+        let late = [nop(SIG_PROG_END), branch(0), nop(SIG_NONE), nop(SIG_NONE)];
+        assert!(validate(&bytes(&late)).is_err());
+        let info = validate(&bytes(&branchy_colour(2))).unwrap();
+        assert_eq!((info.uniforms, info.unif_addr()), (2, &[0u16][..]));
     }
 }
