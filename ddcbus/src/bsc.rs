@@ -223,7 +223,8 @@ impl Bus {
         }
     }
 
-    fn read_edid(&self, offset: u8, buf: &mut [u8]) -> Result<(), String> {
+    /// One EDID read at `offset` (vc4d's hotplug poll, hotplug.rs).
+    pub fn read_edid(&self, offset: u8, buf: &mut [u8]) -> Result<(), String> {
         match self {
             Bus::Bsc(ddc) => ddc.read_edid(offset, buf),
             Bus::Stb(ddc) => ddc.read_edid(offset, buf),

@@ -64,6 +64,38 @@ pub fn monitor_modes(edid: &Edid) -> Vec<Mode> {
     modes
 }
 
+/// The modes /scheme/displaymode lists: the monitor's, and `always` (the
+/// firmware's mode, the one on the screen) if it does not name them, each
+/// with whether vc4d can set it. With `switch` (vc4d can leave the
+/// firmware's mode and come back) it can set `own`, and the CEA-861 modes
+/// no larger than `own`: the clients' buffers have its size.
+pub fn mode_list(monitor: &[Mode], own: Mode, always: &[Mode], switch: bool) -> Vec<(Mode, bool)> {
+    let fits = |m: &Mode| m.width <= own.width && m.height <= own.height;
+    let can = |m: Mode| switch && (m == own || fits(&m) && crate::cea_mode(&m).is_some());
+    let mut listed = monitor.to_vec();
+    for &m in always {
+        if !listed.contains(&m) {
+            listed.insert(0, m);
+        }
+    }
+    listed.into_iter().map(|m| (m, can(m))).collect()
+}
+
+/// The mode for a monitor plugged in while vc4d runs (redox-rpi#824 step
+/// 4): the one it prefers if vc4d can set it, else the largest one it names
+/// that vc4d can set. None: none of them.
+pub fn hotplug_mode(edid: &Edid, settable: impl Fn(&Mode) -> bool) -> Option<Mode> {
+    let preferred = edid.preferred().map(|t| Mode {
+        width: t.hactive,
+        height: t.vactive,
+        hz: (t.refresh_mhz() + 500) / 1000,
+        interlaced: t.interlaced,
+    });
+    preferred
+        .filter(|m| !m.interlaced && settable(m))
+        .or_else(|| monitor_modes(edid).into_iter().find(|m| settable(m)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -197,5 +229,23 @@ mod tests {
         assert_eq!(modes.iter().filter(|&&x| x == m(1280, 720, 60)).count(), 1);
         assert!(modes.contains(&m(1280, 720, 50)));
         assert!(modes.iter().all(|m| !m.interlaced));
+    }
+
+    #[test]
+    fn hotplug_takes_the_preferred_mode_or_the_largest_settable() {
+        let edid = Edid::parse(&include!("../../edid/tests/nanokvm.in")).unwrap();
+        let fhd = m(1920, 1080, 60);
+        // The firmware's mode is 1080p: the NanoKVM's preferred one.
+        let list = mode_list(&monitor_modes(&edid), fhd, &[fhd], true);
+        let settable = |x: &Mode| list.contains(&(*x, true));
+        assert_eq!(hotplug_mode(&edid, settable), Some(fhd));
+        // The firmware's mode is 720p: 1080p does not fit, 1280x720@60 does.
+        let hd = m(1280, 720, 60);
+        let list = mode_list(&monitor_modes(&edid), hd, &[hd], true);
+        assert!(!list.contains(&(fhd, true)));
+        assert_eq!(hotplug_mode(&edid, |x: &Mode| list.contains(&(*x, true))), Some(hd));
+        // Without the way back vc4d sets nothing.
+        let list = mode_list(&monitor_modes(&edid), fhd, &[fhd], false);
+        assert_eq!(hotplug_mode(&edid, |x: &Mode| list.contains(&(*x, true))), None);
     }
 }
