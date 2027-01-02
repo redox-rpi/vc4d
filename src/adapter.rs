@@ -81,6 +81,9 @@ pub struct Vc4Adapter {
     /// Two scanout buffers for the primary plane (VC4D_FLIP, on unless
     /// `off`); None: the client's buffer is scanned out directly.
     pub flip: Option<Flip>,
+    /// Clients render into the display buffers with the GPU
+    /// (VC4D_FLIP=gpu): flip off and no shadow buffers.
+    pub gpu_direct: bool,
     /// An HVS in memory (VC4D_FAKE): no frames to wait for.
     pub fake: bool,
 }
@@ -683,8 +686,9 @@ impl GraphicsAdapter for Vc4Adapter {
     fn dumb_buffer_config(&self) -> Option<DumbBufferConfig> {
         Some(DumbBufferConfig {
             preferred_depth: 24,
-            // With flip the clients' buffers are normal memory.
-            prefer_shadow: self.flip.is_none(),
+            // With flip the clients' buffers are normal memory. For GPU
+            // rendering the client draws into the shown buffer itself.
+            prefer_shadow: self.flip.is_none() && !self.gpu_direct,
         })
     }
 
@@ -852,6 +856,11 @@ impl Vc4Buffer {
         match Dma::<[u32]>::zeroed_slice(width * height) {
             Ok(dma) => {
                 let mut dma = unsafe { dma.assume_init() };
+                // Screen-sized buffers only: where they lie, to compare with
+                // what an importer (v3d21d, redox-rpi#1113) finds.
+                if width * height * 4 >= 1 << 20 {
+                    println!("vc4d: dumb buffer {width}x{height} in contiguous memory at {:#x}", dma.physical());
+                }
                 let ptr = NonNull::from(&mut *dma);
                 Vc4Buffer { width, height, ptr, dma: Some(dma) }
             }

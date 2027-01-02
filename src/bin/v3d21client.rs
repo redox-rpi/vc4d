@@ -12,7 +12,9 @@
 // a BO handle of another open file, a writable mapping of a shader BO, a
 // shader BO as the render target, a shader that fails the check, a branch
 // in the bin list, an index past the vertex BO, a closed BO, a render
-// target too small, sync objects.
+// target too small, sync objects, a plain BO as a shader, a BO index equal
+// to the handle count. A shader BO mapping made writable with mprotect
+// (if the kernel allows it) must not change what V3D runs.
 //
 //   v3d21client [--width W] [--height H] [--loops N] [--check-only]
 //
@@ -217,11 +219,73 @@ fn job(sc: &Scene) -> uapi::SubmitCl {
 
 /// Runs the triangle; checks the picture unless `check_only`.
 fn draw(dev: &Dev, sc: &Scene, check_only: bool, what: &str) -> bool {
+    draw_job(dev, sc, &job(sc), check_only, what)
+}
+
+/// The triangle with a fragment shader that branches and then resets the
+/// uniforms address (qpu::branchy_colour): the colour only comes out right
+/// if v3d21d put the uniform stream's address into uniform 0. The colour
+/// read comes `gap` instructions after the reset.
+/// Where the branch sits in the branching fragment shader: first (a),
+/// after the scoreboard wait as Mesa's shaders start (b), after three nops (c).
+fn branchy_lead(lead: char) -> Vec<u64> {
+    use qpu::*;
+    match lead {
+        'b' => vec![
+            nop(SIG_WAIT_FOR_SCOREBOARD),
+            branch(0),
+            nop(SIG_NONE),
+            nop(SIG_NONE),
+            nop(SIG_NONE),
+            ldi(0, false, 4),
+            nop(SIG_NONE),
+            unif_reset(0),
+            nop(SIG_NONE),
+            nop(SIG_NONE),
+            alu(SIG_PROG_END, W_TLB_COLOR_ALL, R_UNIF, MUX_A),
+            nop(SIG_NONE),
+            nop(SIG_SCOREBOARD_UNLOCK),
+        ],
+        'c' => [nop(SIG_NONE), nop(SIG_NONE), nop(SIG_NONE)].into_iter().chain(branchy_colour(2)).collect(),
+        _ => branchy_colour(2),
+    }
+}
+
+fn draw_lead(dev: &Dev, sc: &Scene, check_only: bool, lead: char) -> Result<bool, String> {
+    let fs = dev.create_shader_bo(&qpu::bytes(&branchy_lead(lead))).map_err(e("branching fragment shader"))?;
+    let mut s = job(sc);
+    s.bo_handles[0] = fs;
+    let mut rec = cl::gl_triangle_rec(0, 3, 4, 2, TRIANGLE);
+    rec.fs_uniforms = vec![0, TRIANGLE];
+    (s.shader_rec, s.uniforms) = (Vec::new(), Vec::new());
+    uapi::gl_rec_to_streams(&rec, &mut s.shader_rec, &mut s.uniforms);
+    let ok = draw_job(dev, sc, &s, check_only, &format!("triangle with branching fragment shader variant {lead}"));
+    let _ = dev.close_bo(fs);
+    Ok(ok)
+}
+
+fn draw_branchy(dev: &Dev, sc: &Scene, check_only: bool, gap: usize, with_branch: bool) -> Result<bool, String> {
+    // Without the branch (and its delay slots): the reset alone.
+    let code = qpu::branchy_colour(gap);
+    let code = if with_branch { &code[..] } else { &code[4..] }; // from the ldi on
+    let fs = dev.create_shader_bo(&qpu::bytes(code)).map_err(e("branching fragment shader"))?;
+    let mut s = job(sc);
+    s.bo_handles[0] = fs;
+    let mut rec = cl::gl_triangle_rec(0, 3, 4, 2, TRIANGLE);
+    rec.fs_uniforms = vec![0, TRIANGLE];
+    (s.shader_rec, s.uniforms) = (Vec::new(), Vec::new());
+    uapi::gl_rec_to_streams(&rec, &mut s.shader_rec, &mut s.uniforms);
+    let ok = draw_job(dev, sc, &s, check_only, &format!("triangle with a {} fragment shader, colour read {gap} after the uniforms address reset", if with_branch { "branching" } else { "non-branching" }));
+    let _ = dev.close_bo(fs);
+    Ok(ok)
+}
+
+fn draw_job(dev: &Dev, sc: &Scene, s: &uapi::SubmitCl, check_only: bool, what: &str) -> bool {
     let fb = sc.fb.bytes();
     for p in fb.chunks_exact_mut(4) {
         p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
     }
-    let seqno = match dev.submit(&job(sc)) {
+    let seqno = match dev.submit(s) {
         Ok(seqno) => seqno,
         Err(errno) => {
             say(&format!("FAIL: {what}: SUBMIT_CL: {}", errno_name(errno)));
@@ -235,12 +299,24 @@ fn draw(dev: &Dev, sc: &Scene, check_only: bool, what: &str) -> bool {
     let (w, h) = (sc.width, sc.height);
     let pixel = |x: u32, y: u32| u32_at(fb, ((y * w + x) * 4) as usize);
     let (mut tri, mut clear, mut other) = (0u64, 0u64, 0u64);
-    for p in fb[..(w * h * 4) as usize].chunks_exact(4) {
+    // The colours that are neither, with their count and first pixel.
+    let mut odd: Vec<(u32, u64, u32, u32)> = Vec::new();
+    for (i, p) in fb[..(w * h * 4) as usize].chunks_exact(4).enumerate() {
         match u32_at(p, 0) {
             TRIANGLE => tri += 1,
             CLEAR => clear += 1,
-            _ => other += 1,
+            c => {
+                other += 1;
+                if let Some(k) = odd.iter().position(|o| o.0 == c) {
+                    odd[k].1 += 1;
+                } else if odd.len() < 6 {
+                    odd.push((c, 1, i as u32 % w, i as u32 / w));
+                }
+            }
         }
+    }
+    for (c, n, x, y) in &odd {
+        say(&format!("{what}: other colour {c:#010x}: {n} pixel(s), first at {x},{y}"));
     }
     let area = u64::from(w * 3 / 4) * u64::from(h * 3 / 4) / 2;
     let ok = tri.abs_diff(area) * 50 <= area && other == 0 && pixel(w / 2, h * 5 / 8) == TRIANGLE && pixel(1, 1) == CLEAR && pixel(w - 2, 1) == CLEAR;
@@ -262,7 +338,7 @@ fn refused(what: &str, got: Result<(), i32>, want: i32) -> bool {
     ok
 }
 
-fn refusals(dev: &Dev, sc: &Scene) -> Result<bool, String> {
+fn refusals(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
     let mut ok = true;
     let submit = |s: uapi::SubmitCl| dev.submit(&s).map(|_| ());
 
@@ -294,9 +370,38 @@ fn refusals(dev: &Dev, sc: &Scene) -> Result<bool, String> {
             ok = false;
         }
     }
+    // A mapping made writable afterwards (Linux 0c9e63676395): the kernel
+    // may allow it, but the client only ever maps a copy, so the code V3D
+    // runs stays as checked and the next triangle still draws.
+    match dev.map(sc.handles[0], 8, false) {
+        Ok(m) => match unsafe { syscall::mprotect(m.addr, m.len, syscall::MapFlags::PROT_READ | syscall::MapFlags::PROT_WRITE) } {
+            Err(err) => say(&format!("PASS: mprotect of a shader BO mapping to writable refused: {}", errno_name(err.errno))),
+            Ok(_) => {
+                m.bytes().fill(0xff);
+                say("NOTE: the kernel let mprotect make a shader BO mapping writable; its bytes were overwritten");
+                ok &= draw(dev, sc, check_only, "triangle after writing through the mprotect'ed mapping");
+            }
+        },
+        Err(why) => {
+            say(&format!("FAIL: a shader BO for reading: {why}"));
+            ok = false;
+        }
+    }
     let mut s = job(sc);
     s.color_write.hindex = 0;
     ok &= refused("a shader BO as the render target", submit(s), syscall::EINVAL);
+    // A plain BO where the record wants a shader (Linux 15da41dff1f6), and
+    // a BO index one past the handle list (Linux 1fbbd14add40).
+    let plain = dev.create_bo(PAGE).map_err(|e| format!("CREATE_BO: {}", errno_name(e)))?;
+    let mut s = job(sc);
+    s.bo_handles[0] = plain;
+    ok &= refused("a plain BO as the fragment shader", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    let (mut rec, mut unif) = (Vec::new(), Vec::new());
+    uapi::gl_rec_to_streams(&cl::gl_triangle_rec(0, 3, sc.handles.len() as u32, 2, TRIANGLE), &mut rec, &mut unif);
+    (s.shader_rec, s.uniforms) = (rec, unif);
+    ok &= refused("a coordinate shader index equal to the handle count", submit(s), syscall::EINVAL);
+    let _ = dev.close_bo(plain);
     let mut vpm_dma = qpu::pass_through(3);
     vpm_dma[0] = 0xe002_0ca7_0000_0000; // ldi to VPM_ADDR (DMA): never
     ok &= refused("a shader that writes VPM_ADDR", dev.create_shader_bo(&qpu::bytes(&vpm_dma)).map(|_| ()), syscall::EINVAL);
@@ -335,8 +440,75 @@ fn refusals(dev: &Dev, sc: &Scene) -> Result<bool, String> {
     Ok(ok)
 }
 
+/// Jobs Mesa sends that the triangle does not cover: a part of the surface
+/// (min/max tiles, a scissored draw) and a depth-only target without a
+/// colour surface (a shadow map). Both as Linux's vc4_get_rcl() allows.
+fn partial_and_depth_only(dev: &Dev, sc: &Scene, check_only: bool) -> Result<bool, String> {
+    let mut ok = true;
+    let (w, h) = (sc.width, sc.height);
+    let (tx, ty) = cl::tiles(w, h);
+    let fb = sc.fb.bytes();
+    let fill = |fb: &mut [u8]| {
+        for p in fb.chunks_exact_mut(4) {
+            p.copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        }
+    };
+    let pixel = |fb: &[u8], x: u32, y: u32| u32_at(fb, ((y * w + x) * 4) as usize);
+    // The top-left tile only (64x64): cleared there, untouched elsewhere.
+    fill(fb);
+    let mut s = job(sc);
+    (s.max_x_tile, s.max_y_tile) = (0, 0);
+    match dev.submit(&s) {
+        Ok(seqno) if check_only => say(&format!("PASS: tile 0,0 only: job {seqno} accepted (check only)")),
+        Ok(seqno) => {
+            let (inside, outside) = (pixel(fb, 1, 1), pixel(fb, w - 2, h - 2));
+            let good = inside == CLEAR && outside == 0xdead_beef;
+            say(&format!("{}: tile 0,0 only: job {seqno}, pixel 1,1 {inside:#010x} (clear), pixel {},{} {outside:#010x} (untouched)", if good { "PASS" } else { "FAIL" }, w - 2, h - 2));
+            ok &= good;
+        }
+        Err(errno) => {
+            say(&format!("FAIL: tile 0,0 only: SUBMIT_CL: {}", errno_name(errno)));
+            ok = false;
+        }
+    }
+    // Depth only: Z/S (T format) into its own BO, no colour store.
+    let zs_bits = 2 | 1 << 4; // VC4_LOADSTORE_TILE_BUFFER_ZS, T format
+    let zs_len = cl::loadstore_surface(zs_bits, w, h)? as usize;
+    let zs = dev.create_bo(zs_len).map_err(e("Z/S BO"))?;
+    fill(fb);
+    let mut s = job(sc);
+    s.bo_handles.push(zs);
+    s.color_write.hindex = uapi::NO_SURFACE;
+    s.zs_write = uapi::Surface { hindex: 6, offset: 0, bits: zs_bits, flags: 0 };
+    match dev.submit(&s) {
+        Ok(seqno) if check_only => say(&format!("PASS: depth only: job {seqno} accepted (check only)")),
+        Ok(seqno) => {
+            let untouched = fb[..(w * h * 4) as usize].chunks_exact(4).all(|p| u32_at(p, 0) == 0xdead_beef);
+            say(&format!("{}: depth only: job {seqno}, the colour BO untouched: {untouched}", if untouched { "PASS" } else { "FAIL" }));
+            ok &= untouched;
+        }
+        Err(errno) => {
+            say(&format!("FAIL: depth only: SUBMIT_CL: {}", errno_name(errno)));
+            ok = false;
+        }
+    }
+    let submit = |s: uapi::SubmitCl| dev.submit(&s).map(|_| ());
+    let mut s = job(sc);
+    s.color_write.hindex = uapi::NO_SURFACE;
+    ok &= refused("a job with neither a colour nor a Z/S write", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    s.max_x_tile = tx as u8;
+    ok &= refused("a tile past the surface", submit(s), syscall::EINVAL);
+    let mut s = job(sc);
+    (s.min_y_tile, s.max_y_tile) = ((ty - 1) as u8, 0);
+    ok &= refused("a tile range that ends before it starts", submit(s), syscall::EINVAL);
+    let _ = dev.close_bo(zs);
+    Ok(ok)
+}
+
 fn main() {
     let (mut width, mut height, mut loops, mut check_only) = (256u32, 256u32, 1u32, false);
+    let mut lead: Option<char> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut num = |what: &str| args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
@@ -348,8 +520,15 @@ fn main() {
             "--height" => height = num("--height"),
             "--loops" => loops = num("--loops"),
             "--check-only" => check_only = true,
+            "--lead" => {
+                lead = args.next().and_then(|v| v.chars().next()).filter(|c| "abc".contains(*c));
+                if lead.is_none() {
+                    say("FAIL: --lead needs a, b or c");
+                    process::exit(2);
+                }
+            }
             _ => {
-                say(&format!("FAIL: unknown argument {arg}; usage: v3d21client [--width W] [--height H] [--loops N] [--check-only]"));
+                say(&format!("FAIL: unknown argument {arg}; usage: v3d21client [--width W] [--height H] [--loops N] [--check-only] [--lead a|b|c]"));
                 process::exit(2);
             }
         }
@@ -371,7 +550,22 @@ fn main() {
         for n in 1..=loops {
             ok &= draw(&dev, &sc, check_only, &format!("triangle {n} of {loops}"));
         }
-        ok &= refusals(&dev, &sc)?;
+        ok &= refusals(&dev, &sc, check_only)?;
+        ok &= partial_and_depth_only(&dev, &sc, check_only)?;
+        let branches = dev.param(uapi::PARAM_SUPPORTS_BRANCHES).map_err(|e| format!("GET_PARAM: {}", errno_name(e)))?;
+        say(&format!("{}: shader branches supported: {branches}", if branches == 1 { "PASS" } else { "FAIL" }));
+        ok &= branches == 1;
+        // The first branching job of this run (after boot: Tests 1315/1316).
+        if let Some(l) = lead {
+            ok &= draw_lead(&dev, &sc, check_only, l)?;
+        }
+        for l in ['a', 'b', 'c'] {
+            ok &= draw_lead(&dev, &sc, check_only, l)?;
+        }
+        for gap in [2, 3, 4, 6] {
+            ok &= draw_branchy(&dev, &sc, check_only, gap, true)?;
+        }
+        ok &= draw_branchy(&dev, &sc, check_only, 2, false)?;
         ok &= draw(&dev, &sc, check_only, "triangle after the refused calls");
         Ok(ok)
     };

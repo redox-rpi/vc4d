@@ -25,7 +25,9 @@
 // VC4D_EDID=off skips reading the monitor's EDID over DDC (ddcbus/), which
 // runs first, also without an HVS (QEMU with an i2c-ddc device).
 // VC4D_DDCCI=off leaves out /scheme/ddc, DDC/CI transfers to the monitor
-// at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913).
+// at I2C address 0x37 for the `ddc` tool (ddcbus/, redox-rpi#913); on the
+// BCM2711 without the EDID read it opens the bus at the first use
+// (redox-rpi#1648).
 // VC4D_MODE=write lets vc4d program pixel valve 2 and the HDMI timing
 // itself when its values equal the firmware's (mode.rs, stages 3a and 3b);
 // without it vc4d only compares. On the Pi 4 and 400 vc4d reads the EDID
@@ -41,7 +43,12 @@
 // redox-rpi#824 step 2).
 // VC4D_FLIP=off scans the client's buffer
 // out directly, as before (adapter.rs, Flip): without it the primary
-// plane is double buffered.
+// plane is double buffered. VC4D_FLIP=gpu (or /etc/vc4d-gpu-direct) is for
+// clients that render into the display buffers with the GPU (Orbital with
+// GL, redox-rpi#1113): flip off, so every dumb buffer is contiguous and
+// scanned out directly, and no shadow buffers, so the GPU draws into the
+// buffer that is shown. Without it the copy path stays, as for boards or
+// images without a GPU driver.
 
 use std::env;
 use std::thread;
@@ -142,27 +149,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
     let edid = bus.as_ref().and_then(vc4_ddcbus::log_edid);
     // After the EDID read the bus belongs to /scheme/ddc (DDC/CI). On the
-    // BCM2711 without the EDID read, /scheme/ddc takes the bus only at its
-    // first use (`ddc set input 15`), as ddcd does: ddcd steps back when vc4d
-    // is the display driver, so nobody served it before (vc4d#63).
-    let ddcci = !env::var("VC4D_DDCCI").is_ok_and(|v| v == "off");
-    if let Some(bus) = bus {
-        if ddcci {
-            vc4_ddcbus::scheme::start(bus);
-        } else {
-            println!("vc4d: ddc: off (VC4D_DDCCI=off)");
-        }
-    } else if vc5 && ddcci {
-        println!("vc4d: ddc: /scheme/ddc opens HDMI0's DDC bus at its first use");
-        let opener: vc4_ddcbus::scheme::Opener = Box::new(|| {
-            let dtb = std::fs::read("/scheme/kernel.dtb").map_err(|err| format!("no devicetree: {err}"))?;
-            let fdt = Fdt::new(&dtb).map_err(|err| format!("no devicetree: {err:?}"))?;
-            vc4_ddcbus::Bus::open(Some(&fdt), true)
-        });
-        vc4_ddcbus::scheme::start_lazy(
-            opener,
-            vc4_ddcbus::scheme::Options { retries: 2, pause: std::time::Duration::from_millis(30) },
-        );
+    // BCM2711 without the EDID read the scheme is still there, but opens
+    // the bus only at its first use, so `ddc` works without a flag
+    // (redox-rpi#1648).
+    let ddcci_off = env::var("VC4D_DDCCI").is_ok_and(|v| v == "off");
+    if ddcci_off {
+        println!("vc4d: ddc: off (VC4D_DDCCI=off)");
+    } else if let Some(bus) = bus {
+        vc4_ddcbus::scheme::start(bus);
+    } else if vc5 {
+        vc4_ddcbus::scheme::start_lazy(true);
     }
     let bus_addr = fdt
         .as_ref()
@@ -325,9 +321,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         );
     }
 
-    let flip_off = env::var("VC4D_FLIP").is_ok_and(|v| v == "off")
+    let gpu_direct = env::var("VC4D_FLIP").is_ok_and(|v| v == "gpu")
+        || std::path::Path::new("/etc/vc4d-gpu-direct").exists();
+    let flip_off = gpu_direct
+        || env::var("VC4D_FLIP").is_ok_and(|v| v == "off")
         || std::path::Path::new("/etc/vc4d-flip-off").exists();
-    let flip = if flip_off {
+    let flip = if gpu_direct {
+        println!("vc4d: flip: off for GPU rendering (VC4D_FLIP=gpu or /etc/vc4d-gpu-direct), clients' buffers scanned out directly, no shadow buffers");
+        None
+    } else if flip_off {
         println!("vc4d: flip: off (VC4D_FLIP=off or /etc/vc4d-flip-off), clients' buffers scanned out directly");
         None
     } else {
@@ -367,6 +369,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         shown: shown.clone(),
         shot_screen: shot_screen.clone(),
         flip,
+        gpu_direct,
         fake: fake.is_some(),
     };
     let mut scheme = GraphicsScheme::new(adapter, "display.vc4".to_owned(), false);
