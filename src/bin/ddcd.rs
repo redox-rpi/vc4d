@@ -16,26 +16,89 @@
 //
 // Environment: DDCD=off ends it at once, and so does DISPLAY_DRIVER=vc4d
 // (redox-rpi#967, ddcbus/src/choice.rs).
+//
+// `ddcd --background` starts ddcd as a process of its own, with its output
+// in the system log, and returns once /scheme/ddc is there: for the
+// package's trigger, so `ddc` works right after `pkg install ddc`, without
+// a reboot (redox-rpi#1741). pkg waits for the trigger's output, so the
+// started ddcd must not keep this one's stdout and stderr.
 
-use std::process::ExitCode;
-use std::time::Duration;
+use std::fs::OpenOptions;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use fdt::Fdt;
 use vc4_ddcbus::Bus;
 use vc4_ddcbus::scheme::{self, Options};
 
-/// Tries after the first failed one, and the pause before each.
-const RETRIES: u32 = 2;
-const PAUSE: Duration = Duration::from_millis(30);
-
-fn scheme_exists(name: &str) -> bool {
-    std::fs::read_dir("/scheme")
-        .map(|dir| dir.flatten().any(|entry| entry.file_name() == name))
-        .unwrap_or(false)
+/// Whether a live driver serves /scheme/ddc. The name stays in /scheme after
+/// its ddcd ended (opens then fail with ENODEV), so ask the scheme: a path
+/// below it is refused with EACCES before any bus access (ddcbus/scheme.rs).
+fn ddc_alive() -> bool {
+    match std::fs::File::open("/scheme/ddc/probe") {
+        Ok(_) => true,
+        Err(err) => !matches!(err.raw_os_error(), Some(2 | 19)) // ENOENT, ENODEV
+    }
 }
 
 fn devicetree() -> Vec<u8> {
     std::fs::read("/scheme/kernel.dtb").unwrap_or_default()
+}
+
+/// The system log for a ddcd started with --background, else nothing.
+fn log_output() -> Stdio {
+    match OpenOptions::new().write(true).open("/scheme/log") {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    }
+}
+
+unsafe extern "C" {
+    // relibc (and any libc): a new session, so no terminal and no process
+    // group of the caller's.
+    fn setsid() -> i32;
+}
+
+/// Starts ddcd again without --background, detached from this process's
+/// output and session, and waits up to 5 s for its /scheme/ddc. Without its
+/// own session it stays in the caller's process group, and ptyd's SIGHUP to
+/// that group when the terminal (a devsh command, an SSH login) closes ends
+/// it (pi-tests Test 1421).
+fn background() -> ExitCode {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "/usr/bin/ddcd".into());
+    let mut command = Command::new(&exe);
+    command.stdin(Stdio::null()).stdout(log_output()).stderr(log_output());
+    // SAFETY: setsid is async-signal-safe and touches no memory of ours.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            println!("ddcd: cannot start {}: {err}", exe.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if ddc_alive() {
+            println!("ddcd: started, /scheme/ddc is there");
+            return ExitCode::SUCCESS;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            println!("ddcd: ended without /scheme/ddc ({status}), see the system log");
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("ddcd: runs, but no /scheme/ddc after 5 s");
+    ExitCode::FAILURE
 }
 
 fn main() -> ExitCode {
@@ -51,9 +114,12 @@ fn main() -> ExitCode {
         println!("ddcd: vc4d is the display driver (DISPLAY_DRIVER=vc4d), it serves /scheme/ddc");
         return ExitCode::SUCCESS;
     }
-    if scheme_exists("ddc") {
-        println!("ddcd: /scheme/ddc is there already (vc4d), nothing to do");
+    if ddc_alive() {
+        println!("ddcd: /scheme/ddc is there already (vc4d or ddcd), nothing to do");
         return ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).is_some_and(|a| a == "--background") {
+        return background();
     }
     let dtb = devicetree();
     let Ok(fdt) = Fdt::new(&dtb) else {
@@ -71,7 +137,7 @@ fn main() -> ExitCode {
         let fdt = Fdt::new(&dtb).map_err(|err| format!("no devicetree: {err:?}"))?;
         Bus::open(Some(&fdt), vc5)
     });
-    match scheme::serve_lazy(opener, Options { retries: RETRIES, pause: PAUSE }) {
+    match scheme::serve_lazy(opener, Options::shared()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             println!("ddcd: {err}");

@@ -325,7 +325,11 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
             return Err(at(format!("vertex offset {} past BO size {}", rec.vertex_offset, vertices.size)));
         }
         let unif_bus = layout.uniforms + 4 * uniforms.len() as u32;
+        let first = uniforms.len();
         uniforms.extend_from_slice(&rec.uniforms);
+        for &o in info.unif_addr() {
+            uniforms[first + o as usize] = unif_bus;
+        }
         recs.push(rec.flags);
         recs.push(rec.stride);
         recs.push(info.uniforms as u8);
@@ -368,6 +372,11 @@ pub fn validate(job: &BinJob, layout: &Layout) -> Result<Validated, String> {
                 let t = bo(tex).map_err(at)?;
                 let p0 = texture_p0(t, p).map_err(|why| at(format!("{what}, texture sample {k} (BO index {tex}): {why}")))?;
                 uniforms[first + sample.params[0] as usize] = p0;
+            }
+            // Uniforms address resets after branches: the address of this
+            // shader's uniform stream (vc4_validate_gl_shader_rec()).
+            for &o in info.unif_addr() {
+                uniforms[first + o as usize] = unif_bus;
             }
             Ok((b.bus, unif_bus, info.threaded))
         };
@@ -823,6 +832,10 @@ pub struct RenderSetup {
     /// without INCREASING_X or _Y).
     pub decreasing_x: bool,
     pub decreasing_y: bool,
+    /// The tiles rendered, min x, min y, max x, max y (the submit's
+    /// min/max_x/y_tile); None for the whole surface. Checked by the
+    /// caller to lie within the surface.
+    pub tiles: Option<[u32; 4]>,
 }
 
 /// The render control list, as Linux's vc4_create_rcl_bo() and
@@ -844,11 +857,13 @@ pub fn rcl(r: &RenderSetup) -> Vec<u8> {
         .u16(r.height as u16)
         .u16(r.color_write.map_or(0, |c| c.bits));
     let (cols, rows) = tiles(r.width, r.height);
-    for yi in 0..rows {
-        let y = if r.decreasing_y { rows - 1 - yi } else { yi };
-        for xi in 0..cols {
-            let x = if r.decreasing_x { cols - 1 - xi } else { xi };
-            let last = yi == rows - 1 && xi == cols - 1;
+    let [x0, y0, x1, y1] = r.tiles.unwrap_or([0, 0, cols - 1, rows - 1]);
+    let (nx, ny) = (x1 - x0 + 1, y1 - y0 + 1);
+    for yi in 0..ny {
+        let y = if r.decreasing_y { y1 - yi } else { y0 + yi };
+        for xi in 0..nx {
+            let x = if r.decreasing_x { x1 - xi } else { x0 + xi };
+            let last = yi == ny - 1 && xi == nx - 1;
             let coords = |cl: &mut Cl| {
                 cl.u8(TILE_COORDINATES).u8(x as u8).u8(y as u8);
             };
@@ -901,6 +916,7 @@ pub fn render_list(fb: u32, bits: u16, width: u32, height: u32, colour: u32, til
         tile_alloc,
         decreasing_x: false,
         decreasing_y: false,
+        tiles: None,
     })
 }
 
@@ -1112,6 +1128,7 @@ mod tests {
             tile_alloc: Some(0xc500_0000),
             decreasing_x: false,
             decreasing_y: false,
+            tiles: None,
         };
         let r = rcl(&setup);
         // Clear (14), None store (3 + 7), config (11), then per tile:
@@ -1138,6 +1155,48 @@ mod tests {
         // Decreasing X: the first tile is the rightmost.
         let back = rcl(&RenderSetup { decreasing_x: true, clear: None, zs_write: None, tile_alloc: None, ..setup });
         assert_eq!(&back[11..14], &[TILE_COORDINATES, 1, 0]);
+    }
+
+    #[test]
+    fn render_lists_of_part_of_the_surface_and_depth_only() {
+        let zs = RenderSurface { addr: 0xc800_0000, bits: LOADSTORE_BUFFER_ZS | 1 << 4 };
+        let colour = RenderSurface { addr: 0xc000_0000, bits: RENDER_CONFIG_FORMAT_RGBA8888 | RENDER_CONFIG_MEMORY_FORMAT_T };
+        // 4x3 tiles; only tiles 1,1 to 2,2 as Mesa sends for a scissored draw.
+        let setup = RenderSetup {
+            width: 256,
+            height: 192,
+            color_write: Some(colour),
+            color_read: None,
+            zs_read: None,
+            zs_write: None,
+            clear: None,
+            tile_alloc: Some(0xc500_0000),
+            decreasing_x: false,
+            decreasing_y: false,
+            tiles: Some([1, 1, 2, 2]),
+        };
+        let r = rcl(&setup);
+        // Config (11), then per tile coordinates (3), branch (5), store (1).
+        let tile = 3 + 5 + 1;
+        assert_eq!(r.len(), 11 + 4 * tile);
+        let coords: Vec<_> = r[11..].chunks(tile).map(|t| (t[0], t[1], t[2])).collect();
+        assert_eq!(coords, [(TILE_COORDINATES, 1, 1), (TILE_COORDINATES, 2, 1), (TILE_COORDINATES, 1, 2), (TILE_COORDINATES, 2, 2)]);
+        // The branch of tile 2,1 goes to block 1 * 4 + 2 of the full surface.
+        assert_eq!(u32_at(&r[11 + tile..], 4), 0xc500_0000 + 6 * TILE_ALLOC_INIT_BYTES);
+        assert_eq!(r[11 + tile - 1], STORE_MS_TILE_BUFFER);
+        assert_eq!(r[r.len() - 1], STORE_MS_TILE_BUFFER_AND_EOF);
+        // Decreasing: the first tile is 2,2, the last 1,1.
+        let back = rcl(&RenderSetup { decreasing_x: true, decreasing_y: true, ..setup });
+        assert_eq!(&back[11..14], &[TILE_COORDINATES, 2, 2]);
+        assert_eq!(&back[11 + 3 * tile..11 + 3 * tile + 3], &[TILE_COORDINATES, 1, 1]);
+        // Depth only (a shadow map): no colour store, the Z/S store ends the list.
+        let depth = rcl(&RenderSetup { color_write: None, zs_write: Some(zs), tiles: None, ..setup });
+        assert_eq!(u32_at(&depth, 1), 0);
+        assert!(!depth.contains(&STORE_MS_TILE_BUFFER_AND_EOF));
+        let end = &depth[depth.len() - 7..];
+        assert_eq!(end[0], STORE_TILE_BUFFER_GENERAL);
+        assert_eq!(u16_at(end, 1), zs.bits);
+        assert_eq!(u32_at(end, 3), zs.addr | LOADSTORE_EOF);
     }
 
     #[test]

@@ -67,9 +67,7 @@ mod client;
 mod csd;
 #[path = "v3d/render.rs"]
 mod render;
-#[path = "v3d/uapi.rs"]
-#[allow(dead_code)]
-mod uapi;
+use vc4_v3d::uapi;
 
 // The Pi 400's devicetree (bcm2711-rpi-400.dtb): /v3dbus/v3d@7ec04000 with
 // reg-names hub and core0, and /v3dbus ranges 0x7c500000 -> 0xfc500000. The
